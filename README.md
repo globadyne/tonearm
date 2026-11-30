@@ -207,6 +207,22 @@ Tonearm has an app for iPhone and Android (`mobile/`). It finds the server on
 your Wi-Fi by itself. Android builds are published automatically on the repo's
 Releases page; the iPhone app is built with Xcode. See `mobile/README.md`.
 
+## Installing on Windows
+
+Download **TonearmSetup.exe** from the repo's Releases page ("Tonearm for
+Windows") and run it. Nothing else is needed: no Python, no command prompt.
+
+- Tonearm lives in the tray (by the clock). Click it to open Tonearm in your
+  browser; right-click for **Start with Windows**, **Show logs**, **Restart**
+  and **Quit**.
+- The server and this PC's player both run in the background, and restart by
+  themselves if either stops.
+- It installs for your Windows user only (no administrator prompt). Your
+  library data stays in `%LOCALAPPDATA%\Tonearm`, so reinstalling or updating
+  keeps everything.
+
+`Start Tonearm.bat` still works for running from the source code.
+
 ## Windows player (Tonearm Agent)
 
 The player plays bit-perfect through your DAC's ASIO driver, if it has one, or
