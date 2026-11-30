@@ -1,5 +1,6 @@
 # Builds the Mac app: Tonearm.app (menu-bar app with its own window), as
-# Tonearm.dmg, published as the "mac-latest" release. Apple silicon.
+# a disk image per Mac type, published as the "mac-latest" release:
+#   Tonearm-AppleSilicon.dmg (M1 and later) and Tonearm-Intel.dmg.
 name: Mac app
 
 on:
@@ -12,7 +13,15 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest       # Apple silicon
+            kind: AppleSilicon
+          - runner: macos-15-intel     # Intel
+            kind: Intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -43,19 +52,24 @@ jobs:
         run: |
           codesign --force --deep -s - desktop/dist/Tonearm.app
           mkdir -p out dmg && cp -R desktop/dist/Tonearm.app dmg/ && ln -s /Applications dmg/Applications
-          hdiutil create -volname Tonearm -srcfolder dmg -ov -format UDZO out/Tonearm.dmg
+          file desktop/dist/Tonearm.app/Contents/MacOS/Tonearm
+          hdiutil create -volname Tonearm -srcfolder dmg -ov -format UDZO out/Tonearm-${{ matrix.kind }}.dmg
+          # the old name keeps working for Apple silicon
+          if [ "${{ matrix.kind }}" = AppleSilicon ]; then cp out/Tonearm-AppleSilicon.dmg out/Tonearm.dmg; fi
       - uses: actions/upload-artifact@v4
         with:
-          name: Tonearm-mac
-          path: out/Tonearm.dmg
+          name: Tonearm-mac-${{ matrix.kind }}
+          path: out/*.dmg
       - name: Publish as the latest Mac release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: mac-latest
           name: Tonearm for Mac (latest build)
           body: |
-            Built from ${{ github.sha }} on ${{ github.ref_name }}. Apple silicon Macs.
-            Open Tonearm.dmg and drag Tonearm to Applications. The first time, right-click
+            Built from ${{ github.sha }} on ${{ github.ref_name }}.
+            Tonearm-AppleSilicon.dmg: Macs with M1 or later. Tonearm-Intel.dmg: Intel Macs.
+            (Apple menu > About This Mac shows which: "Chip: Apple M..." or "Processor: Intel".)
+            Open the disk image and drag Tonearm to Applications. The first time, right-click
             Tonearm and choose Open (the app isn't notarised by Apple yet).
           prerelease: true
-          files: out/Tonearm.dmg
+          files: out/*.dmg
