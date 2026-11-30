@@ -7,7 +7,8 @@ format changes between tracks (the Windows agent reopens its device; AirPlay
 never sees a change because it always receives 44.1/16).
 
 Modes:
-  native  - bit-perfect: PCM at the file's own rate and depth, DSD as DoP
+  native  - bit-perfect: PCM at the file's own rate and depth, DSD as native
+            DSD where the endpoint supports it, otherwise DoP
   airplay - 44.1 kHz / 16-bit stereo, the most AirPlay can carry
 """
 from __future__ import annotations
@@ -23,19 +24,20 @@ from . import config, dsd
 log = logging.getLogger("tonearm.stream")
 
 CHUNK_SECONDS = 0.1
+SAMPLE_WIDTH = {"s16le": 2, "s32le": 4, "u8": 1}
 
 
 @dataclass
 class Format:
-    kind: str            # 'pcm' or 'dop'
-    rate: int
+    kind: str            # 'pcm', 'dop' or 'dsd' (raw native DSD)
+    rate: int            # frames per second; for 'dsd' a frame is one byte (8 DSD bits) per channel
     channels: int
-    sample_fmt: str      # 's16le' or 's32le' (left-justified)
-    bits: int            # valid bits in the container (16, 24, 32)
+    sample_fmt: str      # 's16le', 's32le' (left-justified) or 'u8' (DSD bytes, MSB first)
+    bits: int            # valid bits in the container (16, 24, 32; 1 for DSD)
 
     @property
     def frame_bytes(self) -> int:
-        return self.channels * (2 if self.sample_fmt == "s16le" else 4)
+        return self.channels * SAMPLE_WIDTH[self.sample_fmt]
 
     def same_as(self, other: "Format | None") -> bool:
         return other is not None and (self.kind, self.rate, self.channels, self.sample_fmt) == \
@@ -76,10 +78,14 @@ def best_rate(rates, limit: int, family: int = 44100) -> int | None:
     return max(other) if other else (min(rates) if rates else None)
 
 
-def plan(track: dict, mode: str, rates: set | None = None) -> tuple[Format, SignalPath]:
+def plan(track: dict, mode: str, rates: set | None = None,
+         dsd_rates: set | None = None) -> tuple[Format, SignalPath]:
     """Decide output format and describe the signal path for one track.
 
     rates: sample rates the endpoint device accepts (None = assume anything).
+    dsd_rates: DSD rates (Hz) the device plays natively (ASIO DSD mode); these
+    are preferred over DoP because they need no PCM rate at all (DSD512 as DoP
+    would need 1.4 MHz PCM, which no DAC takes).
     When the untouched format isn't accepted, convert to the best one that is
     and say so in the signal path, rather than failing."""
     label = track.get("format") or ""
@@ -114,6 +120,10 @@ def plan(track: dict, mode: str, rates: set | None = None) -> tuple[Format, Sign
             return Format("pcm", rate, ch, "s32le", 24), sp
         dop_rate = track["sample_rate"] // 16
         mult = round(track["sample_rate"] / 44100)
+        if dsd_rates and track["sample_rate"] in dsd_rates:
+            sp.steps.append("Native DSD (DSD bits untouched)")
+            sp.output = f"Native DSD{mult} · ASIO"
+            return Format("dsd", track["sample_rate"] // 8, ch, "u8", 1), sp
         if rates and dop_rate not in rates:
             target = best_rate(rates, track["sample_rate"] // 8)
             sp.steps.append(f"DSD{mult} → PCM {target / 1000:g} kHz ({config.resampler_name()}): "
@@ -121,6 +131,8 @@ def plan(track: dict, mode: str, rates: set | None = None) -> tuple[Format, Sign
             sp.output = f"PCM 24/{target / 1000:g}"
             sp.quality = "converted"
             return Format("pcm", target, ch, "s32le", 24), sp
+        if dsd_rates and dop_rate > 384000 and (not rates or dop_rate not in rates):
+            sp.steps.append(f"(native DSD{mult} isn't offered by this driver)")
         fmt = Format("dop", dop_rate, ch, "s32le", 24)
         sp.steps.append("DoP packing (DSD bits untouched)")
         sp.output = f"DoP · native DSD{mult}"
@@ -202,6 +214,21 @@ async def _dop(path: str, fmt: Format, start: float, encoder: dsd.DopEncoder) ->
         reader.close()
 
 
+async def _dsd_raw(path: str, start: float) -> AsyncIterator[bytes]:
+    """Native DSD: interleaved bytes, one per channel per frame, MSB first."""
+    info = await asyncio.to_thread(dsd.probe, Path(path))
+    reader = dsd.DsdReader(info, start)
+    per_chunk = max(1, int(info.rate / 8 * CHUNK_SECONDS))
+    try:
+        while True:
+            block = await asyncio.to_thread(reader.read, per_chunk)
+            if block is None or not len(block):
+                break
+            yield block.astype("u1", copy=False).tobytes()
+    finally:
+        reader.close()
+
+
 @dataclass
 class Segment:
     index: int              # queue index
@@ -220,13 +247,15 @@ class Program:
     """
 
     def __init__(self, get_track: Callable[[int], dict | None], mode: str,
-                 index: int = 0, start: float = 0.0, rates: set | None = None):
+                 index: int = 0, start: float = 0.0, rates: set | None = None,
+                 dsd_rates: set | None = None):
         self.get_track = get_track
         self.mode = mode
         self.index = index
         self.start = start
         self.encoder = dsd.DopEncoder()   # shared: DoP marker phase continues across tracks
         self.rates = rates
+        self.dsd_rates = dsd_rates
 
     async def segments(self) -> AsyncIterator[Segment]:
         i, start = self.index, self.start
@@ -234,8 +263,10 @@ class Program:
             track = self.get_track(i)
             if track is None:
                 return
-            fmt, sp = plan(track, self.mode, self.rates)
-            if fmt.kind == "dop":
+            fmt, sp = plan(track, self.mode, self.rates, self.dsd_rates)
+            if fmt.kind == "dsd":
+                chunks = _dsd_raw(track["path"], start)
+            elif fmt.kind == "dop":
                 chunks = _dop(track["path"], fmt, start, self.encoder)
             else:
                 chunks = _ffmpeg_pcm(track["path"], fmt, start, self.mode,

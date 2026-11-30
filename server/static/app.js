@@ -101,7 +101,10 @@ function zoneSubtitle(z) {
   if (z.error) return `<span class="off">${esc(z.error)}</span>`;
   if (z.kind === "upnp") parts.push(z.details?.model || "DLNA renderer", z.native_dsd ? "native DSD" : "PCM only", z.details?.gapless === false ? "gaps between tracks" : "gapless");
   if (z.kind === "airplay") parts.push("AirPlay, up to 16/44.1");
-  if (z.kind === "agent") parts.push("Tonearm Agent", "bit-perfect, DSD via DoP");
+  if (z.kind === "agent") {
+    const d = z.details?.dsd_rates;
+    parts.push("Tonearm Agent", d?.length ? `bit-perfect, native DSD up to DSD${Math.round(Math.max(...d) / 44100)}` : "bit-perfect, DSD via DoP");
+  }
   if (z.details?.external) parts.push("in use by another app");
   return esc(parts.join(", "));
 }

@@ -14,7 +14,7 @@ about where each one came from, with no compromise to sound quality.
 | Endpoint | PCM | DSD | Gapless | Volume |
 |---|---|---|---|---|
 | Eversolo / DLNA renderer | Original file, byte for byte | Original DSF/DFF, native | Yes, next track pre-loaded (SetNextAVTransportURI) | Yes, synced both ways, with mute |
-| Windows (Tonearm Agent) | Bit-perfect, WASAPI exclusive | DoP: DSD bits untouched, DAC plays natively | Yes, within the same format | On your DAC (bit-perfect path) |
+| Windows (Tonearm Agent) | Bit-perfect, ASIO or WASAPI exclusive | Native DSD through ASIO (up to DSD512), otherwise DoP | Yes, within the same format | On your DAC (bit-perfect path) |
 | Apple TV (AirPlay) | Converted to 16/44.1 (AirPlay's limit) | Converted to PCM | Yes, one continuous stream | Yes |
 
 The Now Playing screen shows the full signal path and a quality lamp:
@@ -205,7 +205,16 @@ under heavy PC load.
 
 The player plays bit-perfect through your DAC's ASIO driver, if it has one, or
 WASAPI exclusive mode. Both bypass the Windows mixer: no resampling, volume or
-effects. DSD is sent as DoP, which nearly every DSD-capable USB DAC accepts.
+effects.
+
+DSD goes to the DAC as **native DSD** when its ASIO driver has a DSD mode (as
+the Gustard, Topping, SMSL, RME and most XMOS/Thesycon-based DACs do). That is
+the same path Roon and foobar2000 use, and it's the only way to reach DSD256 and
+DSD512 on most DACs. The player asks the driver which DSD rates it takes when
+you choose the device. Otherwise, DSD is sent as DoP, which nearly every
+DSD-capable USB DAC accepts. If neither works at a file's rate, the track is
+converted to the best PCM rate the DAC takes, and the signal path says so.
+(TONEARM_NO_NATIVE_DSD=1 turns native DSD off.)
 ASIO entries are listed first in the Output device menu; if a DAC offers both,
 try ASIO first. (If a faulty ASIO driver causes trouble, set TONEARM_NO_ASIO=1.)
 
