@@ -2,7 +2,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { BackHandler } from "react-native";
 
-export type Tab = "library" | "versions" | "queue" | "now";
+export type Tab = "home" | "library" | "versions" | "queue" | "now";
 export type Route = { name: string; params?: any; key: number };
 
 type Nav = {
@@ -19,14 +19,14 @@ const NavCtx = createContext<Nav | null>(null);
 export const useNav = () => useContext(NavCtx)!;
 
 let keySeq = 1;
-const ROOT: Record<Tab, string> = { library: "Library", versions: "VersionsIndex", queue: "Queue", now: "NowPlaying" };
+const ROOT: Record<Tab, string> = { home: "Home", library: "Library", versions: "VersionsIndex", queue: "Queue", now: "NowPlaying" };
 
 export function NavProvider({ children, openZones, openSettings }: {
   children: React.ReactNode; openZones: () => void; openSettings: () => void;
 }) {
-  const [tab, setTabState] = useState<Tab>("library");
+  const [tab, setTabState] = useState<Tab>("home");
   const [stacks, setStacks] = useState<Record<Tab, Route[]>>({
-    library: [{ name: ROOT.library, key: 0 }], versions: [{ name: ROOT.versions, key: 0 }],
+    home: [{ name: ROOT.home, key: 0 }], library: [{ name: ROOT.library, key: 0 }], versions: [{ name: ROOT.versions, key: 0 }],
     queue: [{ name: ROOT.queue, key: 0 }], now: [{ name: ROOT.now, key: 0 }],
   });
   const setTab = useCallback((t: Tab) => {
@@ -39,7 +39,7 @@ export function NavProvider({ children, openZones, openSettings }: {
   const push = useCallback((name: string, params?: any) => {
     // pages about albums and versions open in the tab you're on (Now Playing hands off to Library)
     setTabState((cur) => {
-      const target: Tab = cur === "now" || cur === "queue" ? "library" : cur;
+      const target: Tab = cur === "now" || cur === "queue" ? "library" : cur;   // Home keeps its own history
       setStacks((s) => ({ ...s, [target]: [...s[target], { name, params, key: keySeq++ }] }));
       return target;
     });

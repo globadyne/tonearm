@@ -525,6 +525,7 @@ function connect() {
       S.zones = Object.fromEntries(m.zones.map((z) => [z.id, z]));
       zonesBadge();
       if (location.hash.startsWith("#/zones")) scheduleZones();
+      if (isHome()) scheduleHomeZones();
       if (!S.zoneId && m.zones.length === 1) { S.zoneId = m.zones[0].id; store.set("zone", S.zoneId); }
       renderZoneButton(); renderTransport();
       if (/^#\/(now|queue)/.test(location.hash)) refreshLive();   // page may have rendered before zones arrived
@@ -550,7 +551,7 @@ function connect() {
     } else if (m.type === "library") {
       S.stats = m.stats; railStats();
       // a scan finished: refresh library-style pages so new albums appear without a reload
-      if (/^(#\/?)?$|^#\/(versions|artists)\b/.test(location.hash) && !document.querySelector(".sheet.open")) route();
+      if (/^(#\/?)?$|^#\/(library|versions|artists)\b/.test(location.hash) && !document.querySelector(".sheet.open")) route();
     } else if (m.type === "verify") {
       S.verify[m.track_id] = m.result;
       const el = document.querySelector(`[data-verify="${m.track_id}"]`);
@@ -561,6 +562,7 @@ function connect() {
 }
 
 /* ---------------- zones overview ---------------- */
+const isHome = () => /^(#\/?)?$/.test(location.hash);
 let zonesTimer = null;
 function scheduleZones() { clearTimeout(zonesTimer); zonesTimer = setTimeout(renderZones, 250); }
 function zonesBadge() {
@@ -578,12 +580,7 @@ function zonePositions() {
     if (tm) tm.textContent = `${time(z.position)} / ${time(d)}`;
   });
 }
-function renderZones() {
-  if (!location.hash.startsWith("#/zones")) return;
-  setNav("zones");
-  const zs = Object.values(S.zones).sort((a, b) =>
-    (b.state === "playing") - (a.state === "playing") || (b.online - a.online) || a.name.localeCompare(b.name));
-  const card = (z) => {
+function zoneCard(z) {
     const np = z.now_playing, playing = z.state === "playing" || z.state === "buffering";
     const sp = z.signal_path || {};
     const cur = z.id === S.zoneId;
@@ -607,15 +604,85 @@ function renderZones() {
         ${z.volume != null && z.volume >= 0 ? `<label class="zc-vol"><span class="sr">Volume on ${esc(z.name)}</span><input type="range" min="0" max="100" value="${z.volume}" data-zvol="${esc(z.id)}"></label>` : `<span class="grow"></span>`}
         ${cur ? `<a class="btn small-btn" href="#/now">Now playing</a>` : `<button class="btn small-btn" data-zsel="${esc(z.id)}" ${z.online ? "" : "disabled"}>Control here</button>`}
       </footer></article>`;
-  };
+}
+function bindZoneCards(root, rerender) {
+  root.querySelectorAll("[data-zc]").forEach((b) => b.onclick = () => zoneControl(b.dataset.zc, b.dataset.act));
+  root.querySelectorAll("[data-zvol]").forEach((r) => r.onchange = () => zoneControl(r.dataset.zvol, "volume", +r.value));
+  root.querySelectorAll("[data-zsel]").forEach((b) => b.onclick = () => {
+    S.zoneId = b.dataset.zsel; store.set("zone", S.zoneId); renderZoneButton(); renderTransport(); rerender();
+  });
+}
+const zoneOrder = (a, b) => (b.state === "playing") - (a.state === "playing") || (b.online - a.online) || a.name.localeCompare(b.name);
+function renderZones() {
+  if (!location.hash.startsWith("#/zones")) return;
+  setNav("zones");
+  const zs = Object.values(S.zones).sort(zoneOrder);
+  const card = zoneCard;
   view.innerHTML = `<h1 style="margin:10px 0 4px">Zones</h1>
     <p class="muted" style="margin:0 0 16px">Everything playing in the house. Control any zone from here, or pick one to control everywhere else.</p>
     ${zs.length ? `<div class="zone-grid">${zs.map(card).join("")}</div>` : `<div class="empty"><p>No zones yet. DLNA renderers like the Eversolo and Apple TVs are found on your network; Windows PCs and phones appear once Tonearm runs on them.</p></div>`}`;
-  view.querySelectorAll("[data-zc]").forEach((b) => b.onclick = () => zoneControl(b.dataset.zc, b.dataset.act));
-  view.querySelectorAll("[data-zvol]").forEach((r) => r.onchange = () => zoneControl(r.dataset.zvol, "volume", +r.value));
-  view.querySelectorAll("[data-zsel]").forEach((b) => b.onclick = () => {
-    S.zoneId = b.dataset.zsel; store.set("zone", S.zoneId); renderZoneButton(); renderTransport(); renderZones();
-  });
+  bindZoneCards(view, renderZones);
+}
+
+/* ---------------- home: a synopsis of everything going on ---------------- */
+let homeTimer = null;
+function scheduleHomeZones() { clearTimeout(homeTimer); homeTimer = setTimeout(renderHomeZones, 250); }
+function renderHomeZones() {
+  const el = $("#home-zones");
+  if (!el) return;
+  const active = Object.values(S.zones).filter((z) => z.now_playing && z.state !== "stopped").sort(zoneOrder);
+  const idle = Object.values(S.zones).filter((z) => z.online && !(z.now_playing && z.state !== "stopped"));
+  el.innerHTML = active.length ? `<div class="zone-grid">${active.map(zoneCard).join("")}</div>`
+    : `<div class="home-empty"><p>Nothing is playing right now.</p>
+        ${idle.length ? `<p class="faint small">Ready: ${idle.map((z) => esc(z.name)).join(", ")}</p>` : ""}</div>`;
+  bindZoneCards(el, renderHomeZones);
+  const n = active.filter((z) => z.state === "playing").length;
+  const pz = $("#syn-zones");
+  if (pz) pz.textContent = n ? `${pl(n, "zone")} playing` : active.length ? `${pl(active.length, "zone")} paused` : "Nothing playing";
+}
+function greeting() {
+  const h = new Date().getHours();
+  return h < 5 ? "Good evening" : h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
+}
+async function renderHome() {
+  setNav("home");
+  const mf = await api("/api/music-folders").catch(() => null);
+  if (mf && mf.setup_needed) return renderSetup(mf);
+  view.innerHTML = `<div class="home-head"><h1>${greeting()}</h1><p class="synopsis muted" id="synopsis">Loading…</p><div id="home-status"></div></div>
+    <section class="home-sec"><div class="shelf-head"><h2>Active zones</h2><a class="link-btn" href="#/zones">All zones</a></div><div id="home-zones"></div></section>
+    <div id="home-shelves"></div>
+    <section class="home-sec"><div class="shelf-head"><h2>Your library</h2><a class="link-btn" href="#/library">Open library</a></div><div id="home-lib" class="stat-tiles"></div></section>`;
+  renderHomeZones();
+  const h = await api("/api/home").catch(() => null);
+  if (!h || !$("#synopsis")) return;
+  const w = h.week, L = h.library;
+  const bits = [`<span id="syn-zones"></span>`];
+  bits.push(w.added ? `${pl(w.added, "album")} added this week${w.new_versions ? `, ${w.new_versions} of them new versions` : ""}` : "No new albums this week");
+  if (w.hours) bits.push(`${w.hours} h listened`);
+  $("#synopsis").innerHTML = bits.join(" · ");
+  renderHomeZones();
+  const st = [];
+  if (h.scan?.running) st.push(`Scanning your music: ${h.scan.scanned.toLocaleString()} files checked${h.scan.added ? `, ${h.scan.added} new` : ""}`);
+  if (h.analysis?.running) st.push(`Analysing waveforms and dynamic range${h.analysis.pending ? `: ${h.analysis.pending.toLocaleString()} to go` : ""}`);
+  $("#home-status").innerHTML = st.map((x) => `<span class="status-pill"><span class="spin"></span>${esc(x)}</span>`).join("");
+  const shelf = (title, list, more) => list.length ? `<section class="home-sec shelf" aria-label="${esc(title)}">
+      <div class="shelf-head"><h2>${esc(title)}</h2>${more || ""}</div>
+      <div class="shelf-row">${list.map(albumCard).join("")}</div></section>` : "";
+  $("#home-shelves").innerHTML =
+    shelf("New versions", h.new_versions,
+      `<span class="faint small">Another copy of something you already have</span><a class="link-btn" href="#/versions">Compare</a>`) +
+    shelf("Recently added", h.added, `<button class="link-btn" id="see-added">See all</button>`) +
+    shelf("Recently played", h.played);
+  const see = $("#see-added");
+  if (see) see.onclick = () => { S.lib.sort = "added"; S.lib.fmt = ""; store.set("lib", S.lib); location.hash = "#/library"; };
+  const hours = Math.round((L.seconds || 0) / 3600);
+  const tile = (n, label, href) => `<a class="stat-tile" href="${href}"><b>${(n || 0).toLocaleString()}</b><span>${label}</span></a>`;
+  $("#home-lib").innerHTML = tile(L.albums, L.albums === 1 ? "album" : "albums", "#/library") +
+    tile(L.works, L.works === 1 ? "work" : "works", "#/library") +
+    tile(L.multi_version_works, "with several versions", "#/versions") +
+    tile(L.artists, L.artists === 1 ? "artist" : "artists", "#/artists") +
+    tile(L.dsd_tracks, "DSD tracks", "#/library") +
+    tile(hours, hours === 1 ? "hour of music" : "hours of music", "#/library");
 }
 
 function refreshLive() {
@@ -670,7 +737,7 @@ async function renderLibrary(artist) {
   if (L.fmt) qs.set("fmt", L.fmt);
   if (artist) qs.set("artist", artist);
   const artistName = artist ? (await api(`/api/artist/${encodeURIComponent(artist)}`).catch(() => ({ name: artist }))).name : null;
-  const showShelves = !artist;
+  const showShelves = false;          // shelves live on the Home page
   view.innerHTML = `<h1 style="margin:10px 0 4px">${artist ? esc(artistName) : "Library"}</h1>
     ${showShelves ? `<div id="shelves"></div><h2 class="all-albums">All albums</h2>` : ""}
     <div class="toolbar">
@@ -704,7 +771,7 @@ async function renderShelves(el) {
   el.innerHTML = shelf("Recently played", h.played) +
     shelf("Recently added", h.added, `<button class="link-btn" id="see-added">See all</button>`);
   const see = el.querySelector("#see-added");
-  if (see) see.onclick = () => { S.lib.sort = "added"; S.lib.fmt = ""; store.set("lib", S.lib); renderLibrary(); };
+  if (see) see.onclick = () => { S.lib.sort = "added"; S.lib.fmt = ""; store.set("lib", S.lib); location.hash = "#/library"; };
   if (!h.played.length && !h.added.length) el.nextElementSibling?.remove();   // no "All albums" heading on an empty library
 }
 
@@ -1285,9 +1352,10 @@ async function route() {
     else if (page === "queue") await renderQueue();
     else if (page === "now") await renderNow();
     else if (page === "zones") await renderZones();
+    else if (page === "library") await renderLibrary();
     else if (page === "search") await renderSearch(a);
     else if (page === "settings") await renderSettings();
-    else await renderLibrary();
+    else await renderHome();
   } catch (e) {
     view.innerHTML = `<div class="empty"><h2>This page didn't load</h2><p>${esc(e.message)}</p><p>Check that Tonearm Core is running, then reload.</p></div>`;
   }

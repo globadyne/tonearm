@@ -1177,6 +1177,24 @@ class Library:
         rows = {r["id"]: r for r in self._album_rows(f"WHERE a.id IN ({','.join('?' * len(ids))})", ids)}
         return [rows[i] for i in ids if i in rows]
 
+    def week_summary(self) -> dict:
+        """Counts for the home page synopsis: what arrived and what was played lately."""
+        week = time.time() - 7 * 86400
+        with self.lock:
+            added = self.db.execute("SELECT COUNT(*) FROM albums WHERE added >= ?", (week,)).fetchone()[0]
+            new_versions = self.db.execute(
+                "SELECT COUNT(*) FROM albums a WHERE a.added >= ? AND "
+                "(SELECT COUNT(*) FROM albums b WHERE b.work_id = a.work_id AND b.id != a.id) > 0", (week,)).fetchone()[0]
+            plays = self.db.execute("SELECT COUNT(*) FROM plays WHERE at >= ?", (week,)).fetchone()[0]
+            hours = self.db.execute("SELECT COALESCE(SUM(t.duration),0) FROM plays p JOIN tracks t ON t.id = p.track_id "
+                                    "WHERE p.at >= ?", (week,)).fetchone()[0] / 3600
+        return {"added": added, "new_versions": new_versions, "plays": plays, "hours": round(hours, 1)}
+
+    def new_versions(self, limit: int = 12):
+        """Recently added albums that are another version of something you already had."""
+        return self._album_rows("WHERE (SELECT COUNT(*) FROM albums b WHERE b.work_id = a.work_id AND b.id != a.id) > 0",
+                                [], "a.added DESC", limit=limit)
+
     def recently_added(self, limit: int = 18):
         return self._album_rows("", [], "a.added DESC", limit=limit)
 

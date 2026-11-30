@@ -47,7 +47,7 @@ export function AlbumCard({ a, width, why }: { a: any; width: number; why?: stri
   );
 }
 
-function Shelf({ title, albums, onMore }: { title: string; albums: any[]; onMore?: () => void }) {
+export function Shelf({ title, albums, onMore }: { title: string; albums: any[]; onMore?: () => void }) {
   const t = useTheme();
   if (!albums?.length) return null;
   return (
@@ -76,9 +76,6 @@ export default function Library() {
   const [q, setQ] = useState("");
   const [results, setResults] = useState<any | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [home, setHome] = useState<{ played: any[]; added: any[] } | null>(null);
-  const playingKey = useStore((s) => { const z = s.zoneId ? s.zones[s.zoneId] : null; return z?.now_playing?.album_id || ""; });
-  useEffect(() => { api("/api/home").then(setHome).catch(() => {}); }, [libVer, playingKey]);
 
   useEffect(() => {
     api(`/api/albums?sort=${sort}&group=true`).then(setAlbums).catch((e) => setErr(e.message));
@@ -105,13 +102,6 @@ export default function Library() {
           style={{ flex: 1, color: t.text, fontFamily: FONT.body, fontSize: 15, paddingVertical: 9 }} />
         {q ? <Pressable onPress={() => setQ("")} hitSlop={8}><Icon name="close-circle" size={18} color={t.faint} /></Pressable> : null}
       </View>
-      {!results && home && (home.played.length || home.added.length) ? (
-        <View style={{ gap: 18, marginTop: 4 }}>
-          <Shelf title="Recently played" albums={home.played} />
-          <Shelf title="Recently added" albums={home.added} onMore={() => setSort("added")} />
-          <T size={21} weight="title">All albums</T>
-        </View>
-      ) : null}
       {!results ? (
         <View style={{ flexDirection: "row", gap: 6 }}>
           {SORTS.map((s) => (

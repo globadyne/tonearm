@@ -14,7 +14,7 @@ async def main():
         pg.on('pageerror', lambda e: errs.append(str(e)))
         await pg.add_init_script(f"localStorage.setItem('zone', JSON.stringify('{Z}'))")
         h=lambda: pg.evaluate("location.hash")
-        await pg.goto(B+'/#/'); await pg.wait_for_timeout(1500)
+        await pg.goto(B+'/#/library'); await pg.wait_for_timeout(1500)
         # 1 artist on card
         await pg.locator('#grid .card a.a', has_text='Bill Evans').first.click(); await pg.wait_for_timeout(700)
         check("Card artist → artist page", (await h()).startswith('#/artist/') and await pg.locator('h1').first.inner_text()=='Bill Evans', await h())
@@ -29,7 +29,7 @@ async def main():
         await pg.locator('#back').click(); await pg.wait_for_timeout(700)
         check("Back returns to album", (await h()).startswith('#/album/'), await h())
         # cover click
-        await pg.goto(B+'/#/'); await pg.wait_for_timeout(1200)
+        await pg.goto(B+'/#/library'); await pg.wait_for_timeout(1200)
         check("Back hidden on Library", not await pg.locator('#back').is_visible())
         await pg.locator('#grid .card a.card-art').first.click(); await pg.wait_for_timeout(700)
         check("Card cover → album page", (await h()).startswith('#/album/'), await h())
@@ -70,7 +70,7 @@ async def main():
         await pg.locator('h1 + div .lnk').click(); await pg.wait_for_timeout(700)
         check("Work artist → artist", (await h()).startswith('#/artist/'), await h())
         # 11 rail navigation and keyboard focus
-        for label, frag in (('Library','#/'),('Artists','#/artists'),('Versions','#/versions'),('Queue','#/queue'),('Now playing','#/now'),('Zones','#/zones'),('Settings','#/settings')):
+        for label, frag in (('Home','#/'),('Library','#/library'),('Artists','#/artists'),('Versions','#/versions'),('Queue','#/queue'),('Now playing','#/now'),('Zones','#/zones'),('Settings','#/settings')):
             await pg.locator('.rail a', has_text=label).click(); await pg.wait_for_timeout(500)
             cur = await pg.locator('.rail a[aria-current="page"]').inner_text()
             check(f"Sidebar {label}", (await h()) == frag and label in cur, f"{await h()} / {cur}")
@@ -79,6 +79,17 @@ async def main():
         focused = await pg.evaluate("document.activeElement && (document.activeElement.className + ' ' + document.activeElement.tagName)")
         check("Keyboard focus reaches content", bool(focused), focused)
         # Alt+Left history
+        await pg.goto(B+'/#/artists'); await pg.wait_for_timeout(500); await pg.goto(B+'/#/versions'); await pg.wait_for_timeout(500)
+        await pg.keyboard.press('Alt+ArrowLeft'); await pg.wait_for_timeout(600)
+        # home page
+        await pg.goto(B+'/#/'); await pg.wait_for_timeout(1500)
+        check("Home shows synopsis", 'added this week' in await pg.locator('#synopsis').inner_text() or 'No new albums' in await pg.locator('#synopsis').inner_text(), await pg.locator('#synopsis').inner_text())
+        check("Home shows active zone", await pg.locator('#home-zones .zone-card').count() > 0)
+        await pg.locator('.stat-tile', has_text='with several versions').click(); await pg.wait_for_timeout(700)
+        check("Home tile → Versions", (await h())=='#/versions', await h())
+        await pg.goto(B+'/#/'); await pg.wait_for_timeout(1500)
+        await pg.locator('#home-shelves .card a.a').first.click(); await pg.wait_for_timeout(700)
+        check("Home shelf artist → artist", (await h()).startswith('#/artist/'), await h())
         await pg.goto(B+'/#/artists'); await pg.wait_for_timeout(500); await pg.goto(B+'/#/versions'); await pg.wait_for_timeout(500)
         await pg.keyboard.press('Alt+ArrowLeft'); await pg.wait_for_timeout(600)
         check("Alt+Left goes back", (await h())=='#/artists', await h())

@@ -14,10 +14,12 @@ import Library from "./src/screens/Library";
 import Album from "./src/screens/Album";
 import { VersionsIndex, Work } from "./src/screens/Versions";
 import Artist from "./src/screens/Artist";
+import Home from "./src/screens/Home";
 import { MiniPlayer, NowPlaying, Queue } from "./src/screens/Player";
 import { SettingsSheet, ZoneSheet } from "./src/screens/Sheets";
 
 const TABS: { id: Tab; label: string; icon: any }[] = [
+  { id: "home", label: "Home", icon: "home-outline" },
   { id: "library", label: "Library", icon: "albums-outline" },
   { id: "versions", label: "Versions", icon: "git-compare-outline" },
   { id: "queue", label: "Queue", icon: "list-outline" },
@@ -28,6 +30,7 @@ function Screen() {
   const nav = useNav();
   const r = nav.stack[nav.stack.length - 1];
   switch (r.name) {
+    case "Home": return <Home />;
     case "Library": return <Library />;
     case "Album": return <Album key={r.key} id={r.params.id} />;
     case "VersionsIndex": return <VersionsIndex />;

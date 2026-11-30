@@ -220,8 +220,10 @@ def scan(full: bool = False):
 
 @app.get("/api/home")
 def home():
-    """Shelves for the top of the library: what you've played and what's new."""
-    return {"played": library.recently_played(), "added": library.recently_added()}
+    """The home page: what you've played, what's new, and the state of the library."""
+    return {"played": library.recently_played(), "added": library.recently_added(),
+            "new_versions": library.new_versions(), "week": library.week_summary(),
+            "library": library.stats(), "scan": library.scan_state, "analysis": analyzer.state}
 
 
 @app.get("/api/albums")
