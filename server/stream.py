@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import AsyncIterator, Callable
 
 from . import config, dsd
+from . import dsp as dspmod
 
 log = logging.getLogger("tonearm.stream")
 
@@ -239,6 +240,29 @@ class Segment:
     chunks: AsyncIterator[bytes]
 
 
+def plan_upsample(track: dict, s: dict | None, dsd_rates: set | None):
+    """Format and signal path when the zone upsamples this track to DSD, else None."""
+    if not s or not s.get("enabled") or not dspmod.engine_path():
+        return None
+    target = dspmod.DSD_RATES.get(s["dsd"])
+    if not target or not dsd_rates or target not in dsd_rates:
+        return None
+    rate = track.get("sample_rate") or 0
+    if track.get("is_dsd") or not rate or rate > 705600:
+        return None          # DSD files play natively (bit-perfect)
+    ch = track.get("channels") or 2
+    fname, mname = dspmod.describe(s)
+    sp = SignalPath(source=f"{track.get('format') or ''} · {Path(track['path']).suffix[1:].upper()}")
+    sp.steps = ["Decode to 64-bit float",
+                f"Upsample {rate / 1000:g} kHz → {s['dsd']}: {fname}",
+                f"Delta-sigma modulator: {mname}"]
+    if s.get("gain_db"):
+        sp.steps.append(f"Headroom {s['gain_db']:g} dB")
+    sp.output = f"Native {s['dsd']} · upsampled"
+    sp.quality = "upsampled"
+    return Format("dsd", target // 8, ch, "u8", 1), sp
+
+
 class Program:
     """Gapless producer over a zone's queue.
 
@@ -248,7 +272,7 @@ class Program:
 
     def __init__(self, get_track: Callable[[int], dict | None], mode: str,
                  index: int = 0, start: float = 0.0, rates: set | None = None,
-                 dsd_rates: set | None = None):
+                 dsd_rates: set | None = None, upsample: dict | None = None):
         self.get_track = get_track
         self.mode = mode
         self.index = index
@@ -256,13 +280,106 @@ class Program:
         self.encoder = dsd.DopEncoder()   # shared: DoP marker phase continues across tracks
         self.rates = rates
         self.dsd_rates = dsd_rates
+        self.upsample = upsample
+        self.engine: dspmod.Engine | None = None
+
+    def _up_key(self, track):
+        """Tracks with the same key can share one engine (same source rate and channels)."""
+        if track is None or plan_upsample(track, self.upsample, self.dsd_rates) is None:
+            return None
+        return (track.get("sample_rate"), track.get("channels") or 2)
+
+    async def _start_engine(self, i: int, start: float, track: dict):
+        if self.engine:
+            await self.engine.close()
+        key = self._up_key(track)
+        eng = dspmod.Engine(key[0], key[1], self.upsample)
+        await eng.start()
+        eng.tracks = {}
+
+        async def writer():
+            j, st = i, start
+            try:
+                while True:
+                    t = self.get_track(j)
+                    if self._up_key(t) != key:
+                        break
+                    rec = {"frames": 0, "done": asyncio.Event(), "progress": asyncio.Event()}
+                    eng.tracks[j] = rec
+                    before = eng.frames_in
+
+                    feed = asyncio.create_task(eng.feed(t["path"], st))
+                    try:
+                        while not feed.done():
+                            await asyncio.sleep(0.05)
+                            rec["frames"] = eng.frames_in - before
+                            rec["progress"].set()
+                        await feed
+                    finally:
+                        if not feed.done():
+                            feed.cancel()
+                    rec["frames"] = eng.frames_in - before
+                    rec["done"].set()
+                    rec["progress"].set()
+                    j, st = j + 1, 0.0
+                eng.proc.stdin.close()      # engine pads and flushes the end
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning("upsampler input failed: %s", e)
+                try:
+                    eng.proc.stdin.close()
+                except Exception:
+                    pass
+        eng.writer = asyncio.create_task(writer())
+        self.engine = eng
+
+    async def _engine_chunks(self, eng, j: int):
+        """DSD for queue index j: exactly the bytes its own samples produced."""
+        while j not in eng.tracks:
+            await asyncio.sleep(0.01)
+        rec = eng.tracks[j]
+        claimed = 0
+        while True:
+            done = rec["done"].is_set()
+            avail = rec["frames"] - claimed
+            if avail > 0:
+                n = eng.claim(avail)
+                claimed += avail
+                async for chunk in eng.read(n):
+                    yield chunk
+            elif done:
+                return
+            else:
+                rec["progress"].clear()
+                await rec["progress"].wait()
+
+    async def close(self):
+        if self.engine:
+            await self.engine.close()
+            self.engine = None
 
     async def segments(self) -> AsyncIterator[Segment]:
         i, start = self.index, self.start
+        try:
+            async for seg in self._segments(i, start):
+                yield seg
+        finally:
+            await self.close()
+
+    async def _segments(self, i, start) -> AsyncIterator[Segment]:
         while True:
             track = self.get_track(i)
             if track is None:
                 return
+            up = plan_upsample(track, self.upsample, self.dsd_rates)
+            if up:
+                fmt, sp = up
+                if not (self.engine and i in getattr(self.engine, "tracks", {})):
+                    await self._start_engine(i, start, track)
+                yield Segment(i, track, fmt, sp, start, self._engine_chunks(self.engine, i))
+                i, start = i + 1, 0.0
+                continue
             fmt, sp = plan(track, self.mode, self.rates, self.dsd_rates)
             if fmt.kind == "dsd":
                 chunks = _dsd_raw(track["path"], start)

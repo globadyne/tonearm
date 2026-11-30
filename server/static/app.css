@@ -499,3 +499,8 @@ body.on-now .main { padding-bottom: 88px; }
   .zone-btn { padding: 7px; }
 }
 @media (max-width: 719px) { .album-head .cover-wrap { max-width: 200px; } }
+.lamp.upsampled { background: transparent; border: 2px solid var(--amber); }   /* ring: processed on purpose */
+.dsp-panel { margin-top: 8px; }
+.dsp-panel details.drawer { border-bottom: 0 !important; }
+.dsp-form { display: grid; gap: 8px; max-width: 520px; padding-bottom: 6px; }
+.dsp-form select { height: 34px; font-size: 14px; }

@@ -670,6 +670,30 @@ def _zone(zone_id: str):
         raise HTTPException(404, "zone not found")
 
 
+@app.get("/api/dsp")
+def dsp_info():
+    """The upsampling engine: whether it's installed, its filters and modulators."""
+    from . import dsp
+    return {"available": bool(dsp.engine_path()), "catalogue": dsp.catalogue(), "rates": list(dsp.DSD_RATES)}
+
+
+@app.get("/api/zones/{zone_id}/dsp")
+def zone_dsp(zone_id: str):
+    from . import dsp
+    return dsp.settings(zone_id)
+
+
+@app.put("/api/zones/{zone_id}/dsp")
+async def zone_dsp_set(zone_id: str, request: Request):
+    """Change a zone's upsampling; if it's playing, carry on from the same spot with the new settings."""
+    from . import dsp
+    z = _zone(zone_id)
+    s = dsp.save(zone_id, await request.json())
+    if z.state in ("playing", "buffering") and z.now_playing:
+        await z.start(z.index, z.current_position())
+    return s
+
+
 @app.post("/api/zones/{zone_id}/play")
 async def zone_play(zone_id: str, request: Request):
     """Body: {track_ids:[...]} or {album_id, shuffle?}, plus optional index and position."""

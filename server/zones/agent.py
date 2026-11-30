@@ -27,6 +27,7 @@ import asyncio
 import json
 import logging
 
+from .. import dsp
 from ..stream import Program
 from .base import Zone
 
@@ -86,7 +87,8 @@ class AgentZone(Zone):
         self.set_position(position, playing=False)
         await self._send_json({"type": "flush", "session": self.session})
         self._feeder = asyncio.create_task(self._feed(Program(self.track_at, "native", index, position,
-                                                              rates=self.rates, dsd_rates=self.dsd_rates),
+                                                              rates=self.rates, dsd_rates=self.dsd_rates,
+                                                              upsample=dsp.settings(self.id)),
                                                       self.session))
         asyncio.create_task(self._watchdog(self.session))
         self.notify()

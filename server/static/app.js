@@ -209,7 +209,7 @@ async function renderTransport() {
   renderPosition();
   if (t && t.id !== lastWaveTrack) { lastWaveTrack = t.id; await peaksFor(t.id); renderPosition(); }
 }
-const qualityLabel = (q) => ({ "bit-perfect": "Bit-perfect", lossless: "Lossless", converted: "Converted" }[q] || "");
+const qualityLabel = (q) => ({ "bit-perfect": "Bit-perfect", lossless: "Lossless", converted: "Converted", upsampled: "Upsampled" }[q] || "");
 
 function renderPosition() {
   const z = zone(), t = z?.now_playing;
@@ -984,7 +984,7 @@ async function renderNow() {
   const sp = z.signal_path || {};
   const album = await api(`/api/album/${encodeURIComponent(t.album_id)}`).catch(() => null);
   const errBox = z.error ? `<p class="lk-err np-err">${esc(z.error)}</p>` : "";
-  const qcol = { "bit-perfect": "var(--amber)", lossless: "var(--paper)", converted: "var(--rose)" }[sp.quality] || "var(--faint)";
+  const qcol = { "bit-perfect": "var(--amber)", lossless: "var(--paper)", converted: "var(--rose)", upsampled: "var(--amber)" }[sp.quality] || "var(--faint)";
   const playing = z.state === "playing" || z.state === "buffering";
   view.innerHTML = `<div class="np">
     <div class="np-art">${album ? cover(album, "l") : ""}</div>
@@ -1042,6 +1042,45 @@ function applyTheme(id) {
   renderPosition();
 }
 
+/* Upsampling (Tonearm's DSD engine) for a Windows player zone */
+async function renderDsp(el, z) {
+  if (!z) return;
+  const [info, st] = await Promise.all([api("/api/dsp"), api(`/api/zones/${encodeURIComponent(z.id)}/dsp`)]);
+  const native = (z.details?.dsd_rates || []).map((r) => `DSD${Math.round(r / 44100)}`);
+  if (!info.available) {
+    el.innerHTML = `<p class="faint small" style="margin-top:8px">Upsampling: the engine (tonearm-dsp) isn't installed on the server.</p>`;
+    return;
+  }
+  const cat = info.catalogue;
+  const opt = (list, cur, label = (x) => x.name) => list.map((x) => `<option value="${esc(x.id)}" ${x.id === cur ? "selected" : ""}>${esc(label(x))}</option>`).join("");
+  const rates = info.rates.map((r) => ({ id: r, name: native.includes(r) ? r : `${r} (not offered by this DAC)` }));
+  const f = cat.filters.find((x) => x.id === st.filter) || cat.filters[0];
+  const m = cat.modulators.find((x) => x.id === st.modulator) || cat.modulators[0];
+  const noise = m.noise_20k_db?.[st.dsd];
+  el.innerHTML = `<details class="drawer dsp" ${st.enabled ? "open" : ""}>
+    <summary><span class="d-title">Upsampling</span><span class="d-sum">${st.enabled ? `On: ${esc(st.dsd)}, ${esc(f.name)}, ${esc(m.name)}` : "Off: bit-perfect"}</span></summary>
+    <form class="dsp-form">
+      <label class="check"><input type="checkbox" name="enabled" ${st.enabled ? "checked" : ""}> Upsample PCM to DSD</label>
+      ${native.length ? "" : `<p class="lk-err">${esc(z.name)}'s current output doesn't play native DSD, so upsampling can't be used. Choose the DAC's ASIO driver as the output device.</p>`}
+      <div class="two">
+        <label class="field">Output rate<select name="dsd">${opt(rates, st.dsd)}</select></label>
+        <label class="field">Headroom<select name="gain_db">${[0, -1, -3, -6].map((g) => `<option value="${g}" ${+st.gain_db === g ? "selected" : ""}>${g ? `${g} dB` : "None"}</option>`).join("")}</select></label>
+      </div>
+      <label class="field">Filter<select name="filter">${opt(cat.filters, st.filter)}</select></label>
+      <p class="faint small">${esc(f.about)}</p>
+      <label class="field">Modulator<select name="modulator">${opt(cat.modulators, st.modulator)}</select></label>
+      <p class="faint small">${esc(m.about)}${noise != null ? ` Designed noise to 20 kHz at ${esc(st.dsd)}: ${Math.round(noise)} dB.` : ""}</p>
+      <p class="faint small">DSD files always play untouched. Headroom avoids clipping on loud masters whose peaks between samples go over 0 dBFS.</p>
+    </form></details>`;
+  const form = el.querySelector("form");
+  form.onchange = async () => {
+    const body = { enabled: form.enabled.checked, dsd: form.dsd.value, filter: form.filter.value, modulator: form.modulator.value, gain_db: +form.gain_db.value };
+    try { await api(`/api/zones/${encodeURIComponent(z.id)}/dsp`, { method: "PUT", body }); toast(body.enabled ? "Upsampling updated" : "Upsampling off: bit-perfect"); }
+    catch (e) { toast(e.message); }
+    renderDsp(el, S.zones[z.id]);
+  };
+}
+
 async function renderSettings() {
   setNav("settings");
   const cur = store.get("theme", null);
@@ -1095,7 +1134,8 @@ async function renderSettings() {
       <svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg>
       <span class="grow"><div>${esc(z.name)}</div><div class="faint" style="font-size:14px">${zoneSubtitle(z)}</div>
         ${z.kind === "agent" && z.details?.devices?.length ? `<label class="field" style="margin-top:6px">Output device
-          <select data-agent-dev="${esc(z.id)}">${z.details.devices.map((d) => `<option value="${esc(d.id)}" ${d.id === z.details.device ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select></label>` : ""}</span></li>`).join("")}</ul>` : ""}
+          <select data-agent-dev="${esc(z.id)}">${z.details.devices.map((d) => `<option value="${esc(d.id)}" ${d.id === z.details.device ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select></label>` : ""}
+        ${z.kind === "agent" ? `<div class="dsp-panel" data-dsp-zone="${esc(z.id)}"></div>` : ""}</span></li>`).join("")}</ul>` : ""}
     <p class="muted" style="margin-top:10px">DLNA renderers and Apple TVs are found automatically. If one doesn't appear, add its description URL to TONEARM_RENDERERS on the server. Windows PCs join when Tonearm Agent runs on them.</p>`;
   view.querySelectorAll("[data-theme-id]").forEach((b) => b.onclick = () => {
     applyTheme(b.dataset.themeId || null);
@@ -1109,6 +1149,7 @@ async function renderSettings() {
     const keep = mf.folders.filter((_, i) => i !== +b.dataset.rmf).map((f) => f.path);
     try { await saveFolders(keep); toast("Folder removed from the library"); renderSettings(); } catch (e) { toast(e.message); }
   });
+  view.querySelectorAll("[data-dsp-zone]").forEach((el) => renderDsp(el, S.zones[el.dataset.dspZone]));
   view.querySelectorAll("[data-agent-dev]").forEach((sel) => sel.onchange = async () => {
     await api(`/api/zones/${encodeURIComponent(sel.dataset.agentDev)}/control`, { method: "POST", body: { action: "device", value: sel.value } });
     toast("Output device changed");

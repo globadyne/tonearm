@@ -46,10 +46,10 @@ export const FONT = {
 };
 
 export const qualityColor = (t: Theme, q?: string) =>
-  q === "bit-perfect" ? t.accent : q === "lossless" ? t.paper : q === "converted" ? t.rose : t.faint;
+  q === "bit-perfect" ? t.accent : q === "lossless" ? t.paper : q === "converted" ? t.rose : q === "upsampled" ? t.accent : t.faint;
 
 export const qualityLabel = (q?: string) =>
-  ({ "bit-perfect": "Bit-perfect", lossless: "Lossless", converted: "Converted" } as Record<string, string>)[q || ""] || "";
+  ({ "bit-perfect": "Bit-perfect", lossless: "Lossless", converted: "Converted", upsampled: "Upsampled" } as Record<string, string>)[q || ""] || "";
 
 export const fmtKind = (f?: string) =>
   !f ? "plain" : f.startsWith("DS") ? "dsd" : /MP3|AAC|Vorbis|Opus/.test(f) ? "lossy" : /16\/(44\.1|48)$/.test(f) ? "plain" : "hires";
