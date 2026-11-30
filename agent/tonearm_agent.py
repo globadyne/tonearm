@@ -75,44 +75,100 @@ class Output:
         pass
 
 
+class AudioThread:
+    """One thread owns the sound system. PortAudio is initialised on it, and every
+    device list, open, start, stop and close runs on it. ASIO drivers (and COM,
+    which WASAPI uses) only load from the thread that initialised them; opening a
+    device from another thread fails with 'Failed to load ASIO driver'."""
+
+    def __init__(self):
+        import queue
+        self.q = queue.Queue()
+        self.thread = threading.Thread(target=self._run, daemon=True, name="audio")
+        self.thread.start()
+
+    def _run(self):
+        if platform.system() == "Windows":
+            try:   # make this thread's COM apartment explicit before PortAudio loads drivers
+                import ctypes
+                ctypes.windll.ole32.CoInitializeEx(None, 0x2)   # COINIT_APARTMENTTHREADED
+            except Exception:
+                pass
+        while True:
+            fn, box, done = self.q.get()
+            try:
+                box["result"] = fn()
+            except BaseException as e:      # handed back to the caller
+                box["error"] = e
+            done.set()
+
+    def call(self, fn):
+        if threading.current_thread() is self.thread:
+            return fn()
+        box, done = {}, threading.Event()
+        self.q.put((fn, box, done))
+        done.wait()
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+
+_audio: AudioThread | None = None
+
+
+def audio() -> AudioThread:
+    global _audio
+    if _audio is None:
+        _audio = AudioThread()
+    return _audio
+
+
+def _sd():
+    import sounddevice   # first import (and PortAudio initialisation) happens on the audio thread
+    return sounddevice
+
+
 class SoundDeviceOutput(Output):
     def __init__(self, device):
-        import sounddevice as sd
-        self.sd = sd
+        self.sd = audio().call(_sd)
         self.device = device
         self.stream = None
         self.dtype = None
 
     @staticmethod
     def list_devices():
-        import sounddevice as sd
-        apis = sd.query_hostapis()
-        out = []
-        for i, d in enumerate(sd.query_devices()):
-            if d["max_output_channels"] <= 0:
-                continue
-            api = apis[d["hostapi"]]["name"]
-            if platform.system() == "Windows" and "WASAPI" not in api and "ASIO" not in api:
-                continue
-            label = "ASIO" if "ASIO" in api else ("WASAPI exclusive" if "WASAPI" in api else api)
-            out.append({"id": str(i), "name": f"{d['name']} ({label})", "api": api,
-                        "channels": d["max_output_channels"],
-                        "default_rate": d["default_samplerate"]})
-        # ASIO first: a DAC's own driver is the most direct path when it has one
-        out.sort(key=lambda d: (0 if "ASIO" in d["api"] else 1, d["name"].lower()))
-        return out
+        def work():
+            sd = _sd()
+            apis = sd.query_hostapis()
+            out = []
+            for i, d in enumerate(sd.query_devices()):
+                if d["max_output_channels"] <= 0:
+                    continue
+                api = apis[d["hostapi"]]["name"]
+                if platform.system() == "Windows" and "WASAPI" not in api and "ASIO" not in api:
+                    continue
+                label = "ASIO" if "ASIO" in api else ("WASAPI exclusive" if "WASAPI" in api else api)
+                out.append({"id": str(i), "name": f"{d['name']} ({label})", "api": api,
+                            "channels": d["max_output_channels"],
+                            "default_rate": d["default_samplerate"]})
+            # ASIO first: a DAC's own driver is the most direct path when it has one
+            out.sort(key=lambda d: (0 if "ASIO" in d["api"] else 1, d["name"].lower()))
+            return out
+        return audio().call(work)
 
     @staticmethod
     def default_device():
         """Windows' default playback device, as its WASAPI entry (what the user hears today)."""
-        import sounddevice as sd
-        for api in sd.query_hostapis():
-            if "WASAPI" in api["name"] and api.get("default_output_device", -1) >= 0:
-                return str(api["default_output_device"])
-        try:
-            return str(sd.default.device[1])
-        except Exception:
-            return None
+        def work():
+            sd = _sd()
+            for api in sd.query_hostapis():
+                if "WASAPI" in api["name"] and api.get("default_output_device", -1) >= 0:
+                    return str(api["default_output_device"])
+            try:
+                return str(sd.default.device[1])
+            except Exception:
+                return None
+        return audio().call(work)
 
     def _extra(self):
         info = self.sd.query_devices(int(self.device))
@@ -122,8 +178,11 @@ class SoundDeviceOutput(Output):
         return None   # ASIO is exclusive by design; PortAudio pads 16/24-bit into the driver's 32-bit format losslessly
 
     def open(self, fmt: dict, pull):
+        return audio().call(lambda: self._open(fmt, pull))
+
+    def _open(self, fmt: dict, pull):
         """Try container formats that carry the samples unchanged."""
-        self.close()
+        self._close()
         rate, ch = fmt["rate"], fmt["channels"]
         if fmt["sample_fmt"] == "s16le" and fmt["kind"] == "pcm":
             candidates = ["int16", "int32", "int24"]
@@ -137,21 +196,22 @@ class SoundDeviceOutput(Output):
                     extra_settings=self._extra(), latency="high",
                     callback=lambda out, frames, t, status: pull(out, frames))
                 self.dtype = dtype
-                log.info("device open: %s Hz, %s ch, %s (exclusive)", rate, ch, dtype)
+                log.info("device open: %s Hz, %s ch, %s", rate, ch, dtype)
                 return dtype
             except Exception as e:
                 last = e
         raise RuntimeError(f"device refused {rate} Hz / {ch} ch: {last}")
 
     def start(self):
-        if self.stream:
-            self.stream.start()
+        audio().call(lambda: self.stream and self.stream.start())
 
     def stop(self):
-        if self.stream:
-            self.stream.stop()
+        audio().call(lambda: self.stream and self.stream.stop())
 
     def close(self):
+        audio().call(self._close)
+
+    def _close(self):
         if self.stream:
             try:
                 self.stream.close()
