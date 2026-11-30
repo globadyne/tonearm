@@ -125,6 +125,9 @@ def trim(b, unit, idle=b"\0", min_run=64):
     frames = a[: len(a) // unit * unit].reshape(-1, unit)
     pad = np.frombuffer(idle * unit, np.uint8)
     silent = np.all(frames == pad, axis=1)
+    if idle != b"\0":
+        # a DSD recording can start with a moment of the previous PCM device's zeros
+        silent |= np.all(frames == 0, axis=1)
     keep = ~silent
     # silent runs shorter than min_run are part of the music; longer ones are gaps
     idx = np.flatnonzero(np.diff(np.concatenate([[0], silent.astype(np.int8), [0]])))
