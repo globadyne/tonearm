@@ -240,10 +240,16 @@ def active(s: dict) -> bool:
         s.get("preamp") or any(b.get("on", True) for b in s.get("bands", [])) or s.get("convolution"))
 
 
+def engine_supports() -> bool:
+    """The installed tonearm-dsp knows --eq (older builds don't)."""
+    from . import dsp
+    return "eq" in ((dsp.catalogue() or {}).get("features") or [])
+
+
 def engine_config(zone_id: str) -> str | None:
     """Path of the engine's --eq file for this zone, or None when EQ is off."""
     s = settings(zone_id)
-    if not active(s):
+    if not active(s) or not engine_supports():
         return None
     cfg = {"preamp": effective_preamp(s), "bands": [b for b in s["bands"] if b.get("on", True)]}
     if s.get("convolution"):

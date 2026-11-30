@@ -100,7 +100,8 @@ fn main() {
         let designs = modulator::designs();
         let m: Vec<_> = MODULATORS.iter().map(|(id, name, about)| serde_json::json!({"id": id, "name": name, "about": about,
             "noise_20k_db": designs[id].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v["noise_20k_db"].clone())).collect::<serde_json::Map<_, _>>())})).collect();
-        println!("{}", serde_json::json!({"filters": f, "modulators": m, "dsd": ["DSD64", "DSD128", "DSD256", "DSD512"]}));
+        println!("{}", serde_json::json!({"filters": f, "modulators": m, "dsd": ["DSD64", "DSD128", "DSD256", "DSD512"],
+            "features": ["eq", "convolution", "pcm"]}));
         return;
     }
     let in_rate: u64 = arg(&args, "--in-rate").and_then(|v| v.parse().ok()).unwrap_or(44_100);

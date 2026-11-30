@@ -1329,7 +1329,7 @@ async function renderEq(el, z) {
   if (!z) return;
   let v = await api(`/api/zones/${encodeURIComponent(z.id)}/eq`).catch(() => null);
   if (!v || !v.supported) { el.innerHTML = ""; return; }
-  if (!v.available) { el.innerHTML = `<p class="faint small" style="margin-top:8px">EQ: the engine (tonearm-dsp) isn't installed on the server.</p>`; return; }
+  if (!v.available) { el.innerHTML = `<p class="faint small" style="margin-top:8px">EQ needs a newer DSP engine (tonearm-dsp) on the server: update Tonearm.</p>`; return; }
   let st = structuredClone(v.settings);
   let dirty = false;
   const id = encodeURIComponent(z.id);

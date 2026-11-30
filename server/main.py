@@ -847,7 +847,7 @@ def _eq_view(z) -> dict:
     from . import dsp, eq as eqmod
     s = eqmod.settings(z.id)
     rate = 96000.0
-    return {"settings": s, "supported": z.kind in EQ_KINDS, "available": bool(dsp.engine_path()),
+    return {"settings": s, "supported": z.kind in EQ_KINDS, "available": bool(dsp.engine_path()) and eqmod.engine_supports(),
             "response": eqmod.response(s, rate), "effective_preamp": eqmod.effective_preamp(s),
             "active": eqmod.active(s), "filters": eqmod.filters(), "types": list(eqmod.TYPES)}
 
