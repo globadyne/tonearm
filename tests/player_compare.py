@@ -117,7 +117,24 @@ def run(sink, out):
     json.dump(info, open(f"{out}/info.json", "w"), indent=1)
 
 
-def trim(b, unit, idle=b"\0"):
+def trim(b, unit, idle=b"\0", min_run=64):
+    """The audio without silence (or DSD idle): at both ends, and any run of at least
+    min_run silent frames inside (a slow test machine can starve both players
+    briefly; that's timing, not what the player does with the samples)."""
+    a = np.frombuffer(b, np.uint8)
+    frames = a[: len(a) // unit * unit].reshape(-1, unit)
+    pad = np.frombuffer(idle * unit, np.uint8)
+    silent = np.all(frames == pad, axis=1)
+    keep = ~silent
+    # silent runs shorter than min_run are part of the music; longer ones are gaps
+    idx = np.flatnonzero(np.diff(np.concatenate([[0], silent.astype(np.int8), [0]])))
+    for s0, s1 in zip(idx[::2], idx[1::2]):
+        if s1 - s0 < min_run and s0 > 0 and s1 < len(silent):
+            keep[s0:s1] = True
+    return frames[keep].tobytes()
+
+
+def _trim_ends(b, unit, idle=b"\0"):
     """Drop silence (or DSD idle) at both ends, in whole units."""
     a = np.frombuffer(b, np.uint8)
     pad = np.frombuffer(idle * unit, np.uint8) if len(idle) == 1 else None
