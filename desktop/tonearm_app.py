@@ -186,8 +186,10 @@ def run_window():
     _mac_dock_icon()
     class WindowApi:
         """Called from the page (Settings): the app's own settings."""
+        # pywebview offers every public attribute to the page and walks into it, so the
+        # window is kept private (a public one sends it into an endless loop)
         def __init__(self):
-            self.win = None
+            self._win = None
 
         def app_info(self):
             cur = load_cfg().get("server", "local")
@@ -202,13 +204,13 @@ def run_window():
             after = load_cfg().get("server", "local")
             if after != before:
                 # the menu-bar/tray app sees the change and restarts the player for the new server
-                self.win.load_url(server_url())
+                self._win.load_url(server_url())
             return self.app_info()
 
     api = WindowApi()
     win = webview.create_window("Tonearm", server_url(), width=1320, height=860, min_size=(900, 600),
                                 background_color="#1c1713", text_select=True, js_api=api)
-    api.win = win
+    api._win = win
     # a persistent profile keeps your theme and zone choice between launches
     webview.start(private_mode=False, storage_path=str(DATA / "window"))
 
@@ -270,8 +272,10 @@ def run_chooser():
     _mac_dock_icon()
 
     class Api:
+        # pywebview offers every public attribute to the page and walks into it, so the
+        # window is kept private (a public one sends it into an endless loop)
         def __init__(self):
-            self.win = None
+            self._win = None
 
         def state(self):
             return {"current": load_cfg().get("server", "local"), "found": find_servers(2.0)}
@@ -291,14 +295,14 @@ def run_chooser():
             cfg = load_cfg()
             cfg["server"] = value
             save_cfg(cfg)
-            self.win.destroy()
+            self._win.destroy()
             return ""
 
         def cancel(self):
-            self.win.destroy()
+            self._win.destroy()
 
     api = Api()
-    api.win = webview.create_window("Tonearm: Library server", html=CHOOSER_HTML, js_api=api,
+    api._win = webview.create_window("Tonearm: Library server", html=CHOOSER_HTML, js_api=api,
                                     width=520, height=560, resizable=False, background_color="#1c1713")
     webview.start()
 
