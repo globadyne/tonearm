@@ -287,11 +287,19 @@ class AsioDsdOutput:
                 raise AsioError(f"unsupported DSD sample type {stype}")
             self.lsb_first = stype == ASIOSTDSDInt8LSB1
             mn, mx, pref, gran = drv.buffer_sizes()
-            # aim for ~80 ms per half-buffer: plenty of slack for Python, still responsive
-            want = int(dsd_rate * 0.08)
-            size = max(mn, min(mx, max(pref, want)))
-            if gran > 0:
-                size -= (size - mn) % gran
+            # The driver's preferred size is what it's tuned for (and what Roon uses).
+            # Only if that is very short (< 8 ms) go larger, so Python keeps up.
+            size = pref
+            if size < dsd_rate * 0.008:
+                size = int(dsd_rate * 0.012)
+                if gran == -1:                      # sizes must be powers of two
+                    p2 = 1
+                    while p2 < size:
+                        p2 <<= 1
+                    size = p2
+                elif gran > 0:
+                    size -= (size - mn) % gran
+                size = max(mn, min(mx, size))
             size -= size % 8
             self.samples = size
             self.nbytes = size // 8                 # bytes per channel per half-buffer
@@ -362,7 +370,9 @@ class AsioDsdOutput:
     def start(self):
         if not self.drv or self.running:
             return
+        log.info("native DSD: starting the driver")
         err = self.drv.start()
+        log.info("native DSD: ASIOStart returned %s", err)
         if err != ASE_OK:
             raise AsioError(f"the ASIO driver wouldn't start native DSD (ASIOStart error {err})")
         self.running = True
