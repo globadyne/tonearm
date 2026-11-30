@@ -106,10 +106,31 @@ async def start_discovery_responder():
         return None
 
 
+async def advertise_mdns():
+    """Announce the server as _tonearm._tcp over Bonjour/mDNS, which is how the
+    phone apps find it (phones can't rely on UDP broadcast)."""
+    try:
+        from zeroconf import ServiceInfo
+        from zeroconf.asyncio import AsyncZeroconf
+        ip = lan_ip()
+        name = socket.gethostname().split(".")[0]
+        info = ServiceInfo("_tonearm._tcp.local.", f"Tonearm on {name}._tonearm._tcp.local.",
+                           addresses=[socket.inet_aton(ip)], port=config.HTTP_PORT,
+                           properties={"name": name, "api": "1"}, server=f"{name}.local.")
+        zc = AsyncZeroconf()
+        await zc.async_register_service(info, allow_name_change=True)
+        log.info("announced on the network as 'Tonearm on %s' (%s:%s)", name, ip, config.HTTP_PORT)
+        return zc, info
+    except Exception as e:
+        log.info("mDNS announcement unavailable: %s", e)
+        return None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.loop = asyncio.get_running_loop()
     responder = await start_discovery_responder()
+    mdns = await advertise_mdns() if os.environ.get("TONEARM_DISCOVERY", "1") != "0" else None
     analyzer.start()
     run_scan()
     tasks = [asyncio.create_task(rescan_loop())]
@@ -128,6 +149,12 @@ async def lifespan(app: FastAPI):
     yield
     if responder:
         responder.close()
+    if mdns:
+        try:
+            await mdns[0].async_unregister_service(mdns[1])
+            await mdns[0].async_close()
+        except Exception:
+            pass
     for t in tasks:
         t.cancel()
     for z in list(zones.zones.values()):
@@ -166,6 +193,13 @@ def stats():
     return {"library": library.stats(), "scan": library.scan_state, "analysis": analyzer.state,
             "ram_cache": prefetch.cache.stats(),
             "source_media": SOURCE_MEDIA}
+
+
+@app.get("/api/info")
+def info():
+    """Identifies a Tonearm server to the phone apps."""
+    return {"tonearm": 1, "api": 1, "name": socket.gethostname().split(".")[0],
+            "library": library.stats()}
 
 
 @app.post("/api/scan")
@@ -792,6 +826,10 @@ async def ws_agent(ws: WebSocket):
 
 # ---------------- web app ----------------
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+# The phone app's web build (mobile/dist), so it also runs in a phone's browser at /app
+APP_WEB = Path(__file__).parent.parent / "mobile" / "dist"
+if APP_WEB.is_dir():
+    app.mount("/app", StaticFiles(directory=APP_WEB, html=True), name="app")
 
 
 @app.get("/")

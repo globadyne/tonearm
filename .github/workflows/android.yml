@@ -1,0 +1,53 @@
+# Builds the Tonearm Android app (.apk) whenever the app changes.
+# Download it from the "Tonearm for Android" release on GitHub, or from this
+# run's artifacts.
+name: Android app
+
+on:
+  push:
+    paths: ["mobile/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - run: npm ci
+      - name: Generate the Android project
+        run: npx expo prebuild --platform android --no-install
+      - name: Build the app
+        run: cd android && ./gradlew assembleRelease --no-daemon
+      - name: Name the file
+        run: cp android/app/build/outputs/apk/release/app-release.apk ../Tonearm.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tonearm-android
+          path: Tonearm.apk
+      - name: Publish as the latest Android release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: Tonearm for Android (latest build)
+          body: |
+            Built from ${{ github.sha }} on ${{ github.ref_name }}.
+            On your phone, open this page, tap Tonearm.apk and install it
+            (allow installs from your browser when Android asks).
+          prerelease: true
+          files: Tonearm.apk

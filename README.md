@@ -201,6 +201,12 @@ place a native rewrite would add robustness is the Windows agent's real-time
 audio callback; that's the natural candidate for Rust if you ever hear glitches
 under heavy PC load.
 
+## Phone app
+
+Tonearm has an app for iPhone and Android (`mobile/`). It finds the server on
+your Wi-Fi by itself. Android builds are published automatically on the repo's
+Releases page; the iPhone app is built with Xcode. See `mobile/README.md`.
+
 ## Windows player (Tonearm Agent)
 
 The player plays bit-perfect through your DAC's ASIO driver, if it has one, or
