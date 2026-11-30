@@ -155,8 +155,9 @@ fn render(id: String, fmt: Format, pull: Pull, running: Arc<AtomicBool>, stop: A
         let rc: IAudioRenderClient = unsafe { client.GetService() }.map_err(|e| e.to_string())?;
         let frames = unsafe { client.GetBufferSize() }.map_err(|e| e.to_string())?;
         let block = f.Format.nBlockAlign as usize;
+        let (container, valid) = (f.Format.wBitsPerSample, unsafe { f.Samples.wValidBitsPerSample });
         log::info!("WASAPI exclusive: {} Hz, {} ch, {}-bit container ({} valid), buffer {} frames", fmt.rate, ch,
-            f.Format.wBitsPerSample, unsafe { f.Samples.wValidBitsPerSample }, frames);
+            container, valid, frames);
         Ok((client, rc, ev, frames, block, dt))
     })();
     let (client, rc, ev, frames, block, dt) = match setup {
@@ -165,7 +166,7 @@ fn render(id: String, fmt: Format, pull: Pull, running: Arc<AtomicBool>, stop: A
     };
     // 24-bit packed devices take DevType::I24; others take the player's interleaved bytes as they are
     let mut tmp = vec![0u8; frames as usize * block];
-    let mut write = |tmp: &mut Vec<u8>| -> windows::core::Result<()> {
+    let write = |tmp: &mut Vec<u8>| -> windows::core::Result<()> {
         unsafe {
             let p = rc.GetBuffer(frames)?;
             pull(tmp, frames as usize);
