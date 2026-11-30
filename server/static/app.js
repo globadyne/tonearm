@@ -593,7 +593,9 @@ async function renderLibrary(artist) {
   if (L.fmt) qs.set("fmt", L.fmt);
   if (artist) qs.set("artist", artist);
   const artistName = artist ? (await api(`/api/artist/${encodeURIComponent(artist)}`).catch(() => ({ name: artist }))).name : null;
+  const showShelves = !artist;
   view.innerHTML = `<h1 style="margin:10px 0 4px">${artist ? esc(artistName) : "Library"}</h1>
+    ${showShelves ? `<div id="shelves"></div><h2 class="all-albums">All albums</h2>` : ""}
     <div class="toolbar">
       <div class="seg" role="group" aria-label="Filter">
         ${[["", "All"], ["hires", "Hi-res"], ["dsd", "DSD"], ["multi", "Several versions"]].map(([v, l]) =>
@@ -608,10 +610,25 @@ async function renderLibrary(artist) {
   view.querySelectorAll("[data-fmt]").forEach((b) => b.onclick = () => { L.fmt = b.dataset.fmt; store.set("lib", L); renderLibrary(artist); });
   $("#sort").onchange = (e) => { L.sort = e.target.value; store.set("lib", L); renderLibrary(artist); };
   $("#group").onchange = (e) => { L.group = e.target.checked; store.set("lib", L); renderLibrary(artist); };
+  if (showShelves) renderShelves($("#shelves"));
   const albums = await api("/api/albums?" + qs);
   if (albums.length) return renderProgressive($("#grid"), albums, albumCard);
   $("#grid").innerHTML = albums.length ? ""
     : `<div class="empty"><h2>No albums yet</h2><p>${S.stats?.tracks === 0 || !S.stats ? "Tonearm is scanning your music folders. Albums appear as they're found." : "Nothing matches this filter."}</p></div>`;
+}
+
+/* Recently played and recently added, as rows that scroll sideways */
+async function renderShelves(el) {
+  const h = await api("/api/home").catch(() => null);
+  if (!h || !el.isConnected) return;
+  const shelf = (title, list, more) => list.length ? `<section class="shelf" aria-label="${esc(title)}">
+      <div class="shelf-head"><h2>${esc(title)}</h2>${more || ""}</div>
+      <div class="shelf-row">${list.map(albumCard).join("")}</div></section>` : "";
+  el.innerHTML = shelf("Recently played", h.played) +
+    shelf("Recently added", h.added, `<button class="link-btn" id="see-added">See all</button>`);
+  const see = el.querySelector("#see-added");
+  if (see) see.onclick = () => { S.lib.sort = "added"; S.lib.fmt = ""; store.set("lib", S.lib); renderLibrary(); };
+  if (!h.played.length && !h.added.length) el.nextElementSibling?.remove();   // no "All albums" heading on an empty library
 }
 
 /* Large libraries: render cards in pages as the user scrolls, so 10,000 albums

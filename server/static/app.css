@@ -504,3 +504,18 @@ body.on-now .main { padding-bottom: 88px; }
 .dsp-panel details.drawer { border-bottom: 0 !important; }
 .dsp-form { display: grid; gap: 8px; max-width: 520px; padding-bottom: 6px; }
 .dsp-form select { height: 34px; font-size: 14px; }
+
+/* library shelves: Recently played / Recently added */
+.shelf { margin: 14px 0 6px; }
+.shelf-head { display: flex; align-items: baseline; gap: 14px; }
+.shelf-head h2 { margin: 0 0 10px; }
+.link-btn { background: none; border: 0; padding: 0; color: var(--muted); font-size: 14px; cursor: pointer; }
+.link-btn:hover { color: var(--text); text-decoration: underline; }
+.shelf-row {
+  display: grid; grid-auto-flow: column; grid-auto-columns: 148px; gap: 14px;
+  overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x proximity;
+  padding-bottom: 8px; scrollbar-width: thin;
+}
+.shelf-row > * { scroll-snap-align: start; min-width: 0; }
+@media (min-width: 900px) { .shelf-row { grid-auto-columns: 160px; } }
+h2.all-albums { margin-top: 18px; }

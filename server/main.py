@@ -32,7 +32,17 @@ STATIC = Path(__file__).parent / "static"
 library = Library()
 analyzer = analysis.Analyzer(library)
 zones = ZoneManager(library)
-zones.on_track_change = lambda z: analyzer.request(z.queue[z.index:z.index + 3])
+def _track_changed(z):
+    analyzer.request(z.queue[z.index:z.index + 3])
+    t = z.track_at(z.index)
+    if t and z.state in ("playing", "buffering"):
+        try:
+            library.record_play(t, z.name)       # for Recently played
+        except Exception as e:
+            log.info("couldn't record play: %s", e)
+
+
+zones.on_track_change = _track_changed
 
 
 def _peaks_ready(track_id: int):
@@ -206,6 +216,12 @@ def info():
 def scan(full: bool = False):
     run_scan(full)
     return {"started": True}
+
+
+@app.get("/api/home")
+def home():
+    """Shelves for the top of the library: what you've played and what's new."""
+    return {"played": library.recently_played(), "added": library.recently_added()}
 
 
 @app.get("/api/albums")

@@ -86,6 +86,10 @@ CREATE TABLE IF NOT EXISTS analysis (
     lead_in REAL, tail REAL,        -- seconds of near-silence before/after the music
     tune_cents REAL, tune_conf REAL -- offset from A=440 and how confident that is
 );
+CREATE TABLE IF NOT EXISTS plays (
+    track_id INTEGER, album_id TEXT, zone TEXT, at REAL
+);
+CREATE INDEX IF NOT EXISTS plays_at ON plays(at);
 CREATE TABLE IF NOT EXISTS curation (
     album_id TEXT PRIMARY KEY,
     data TEXT,                      -- JSON provenance record, see CURATION_FIELDS
@@ -1155,6 +1159,26 @@ class Library:
             keep = set(id(v) for v in by_work.values())
             rows = [r for r in rows if id(r) in keep]
         return rows
+
+    # ---------- listening history ----------
+    def record_play(self, track: dict, zone: str):
+        with self.lock:
+            self.db.execute("INSERT INTO plays(track_id, album_id, zone, at) VALUES (?,?,?,?)",
+                            (track["id"], track.get("album_id"), zone, time.time()))
+            self.db.commit()
+
+    def recently_played(self, limit: int = 18):
+        """Albums by when you last listened, most recent first."""
+        ids = [r[0] for r in self.db.execute(
+            "SELECT album_id FROM plays WHERE album_id IS NOT NULL GROUP BY album_id "
+            "ORDER BY MAX(at) DESC LIMIT ?", (limit,))]
+        if not ids:
+            return []
+        rows = {r["id"]: r for r in self._album_rows(f"WHERE a.id IN ({','.join('?' * len(ids))})", ids)}
+        return [rows[i] for i in ids if i in rows]
+
+    def recently_added(self, limit: int = 18):
+        return self._album_rows("", [], "a.added DESC", limit=limit)
 
     def album(self, album_id):
         a = self._album_rows("WHERE a.id=?", (album_id,))
