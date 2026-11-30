@@ -29,6 +29,9 @@ class Zone:
         self.online = True
         self.error: str | None = None
         self.details: dict = {}
+        self._native_db: tuple[float, float] | None = None   # device takes SetVolumeDB in this range
+        self.volume_db: float | None = None
+        self.vol_note: str | None = None                       # e.g. "Capped at the safety limit"
 
     # ----- helpers -----
     def notify(self):
@@ -50,6 +53,60 @@ class Zone:
             return p0 + (time.monotonic() - t0)
         return self.position
 
+    # ----- volume in the device's own terms, with safety limits -----
+    def vol_scale(self):
+        from .. import volume
+        return volume.Scale(volume.settings(self.id), self._native_db)
+
+    def vol_display(self, sc=None) -> float | None:
+        if self.volume is None or self.volume < 0:
+            return None
+        sc = sc or self.vol_scale()
+        if sc.mode == "native_db":
+            return self.volume_db
+        return sc.from_number(self.volume)
+
+    async def _apply_display(self, x: float, sc):
+        """Set the device to display value x (subclasses that take dB override this)."""
+        await self.set_volume(sc.to_number(x))
+
+    async def set_volume_display(self, x: float):
+        from .. import volume
+        if self.volume is None or self.volume < 0:
+            return
+        sc = self.vol_scale()
+        x, note = volume.apply_limits(sc.s, self.vol_display(sc), float(x))
+        x = sc.snap(x)
+        if sc.s["limit"] is not None and x > sc.s["limit"]:      # snapping must not cross the limit
+            x = sc.snap(sc.s["limit"] - sc.step / 2)
+        await self._apply_display(x, sc)
+        self.vol_note = note
+        self.notify()
+
+    async def enforce_volume_limit(self) -> bool:
+        """The device was turned up past the limit by hand: turn it back down."""
+        if self.volume is None or self.volume < 0:
+            return False
+        sc = self.vol_scale()
+        cur = self.vol_display(sc)
+        if sc.s["enforce"] and sc.s["limit"] is not None and cur is not None and cur > sc.s["limit"] + 1e-6:
+            await self._apply_display(sc.s["limit"], sc)
+            self.vol_note = "Turned back down to the safety limit"
+            self.notify()
+            return True
+        return False
+
+    async def guard_start_volume(self):
+        """Playback is starting: never louder than the zone's start limit."""
+        if self.volume is None or self.volume < 0:
+            return
+        sc = self.vol_scale()
+        cur = self.vol_display(sc)
+        lim = sc.s["start_max"]
+        if lim is not None and cur is not None and cur > lim:
+            await self._apply_display(lim, sc)
+            self.vol_note = "Lowered to the start volume limit"
+
     def to_dict(self) -> dict:
         cur = self.track_at(self.index)
         return {
@@ -59,7 +116,17 @@ class Zone:
             "index": self.index, "queue": self.queue, "volume": self.volume, "muted": self.muted,
             "now_playing": cur, "signal_path": self.signal_path,
             "error": self.error, "details": self.details,
+            "vol": self._vol_dict(), "vol_note": self.vol_note,
         }
+
+    def _vol_dict(self):
+        if self.volume is None or self.volume < 0:
+            return None
+        try:
+            sc = self.vol_scale()
+            return sc.describe(self.vol_display(sc))
+        except Exception:
+            return None
 
     # ----- queue operations (shared) -----
     async def play_tracks(self, track_ids: list[int], start_index: int = 0, start_pos: float = 0.0):

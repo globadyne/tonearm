@@ -695,6 +695,28 @@ def dsp_info():
     return {"available": bool(dsp.engine_path()), "catalogue": dsp.catalogue(), "rates": list(dsp.DSD_RATES)}
 
 
+@app.get("/api/zones/{zone_id}/volume")
+def zone_volume(zone_id: str):
+    from . import volume
+    z = _zone(zone_id)
+    return {"settings": volume.settings(zone_id), "scale": z._vol_dict(),
+            "native_db": list(z._native_db) if z._native_db else None}
+
+
+@app.put("/api/zones/{zone_id}/volume")
+async def zone_volume_set(zone_id: str, request: Request):
+    """Volume display (number or dB, calibration) and safety limits for a zone."""
+    from . import volume
+    z = _zone(zone_id)
+    s = volume.save(zone_id, await request.json())
+    try:
+        await z.enforce_volume_limit()       # a new, lower limit applies right away
+    except Exception as e:
+        log.info("couldn't apply the new limit on %s: %s", z.name, e)
+    z.notify()
+    return {"settings": s, "scale": z._vol_dict()}
+
+
 @app.get("/api/zones/{zone_id}/dsp")
 def zone_dsp(zone_id: str):
     from . import dsp
@@ -729,6 +751,10 @@ async def zone_play(zone_id: str, request: Request):
     if body.get("shuffle"):
         import random
         random.shuffle(ids)
+    try:
+        await z.guard_start_volume()          # safety: never start louder than the zone's start limit
+    except Exception as e:
+        log.info("start volume guard on %s: %s", z.name, e)
     await z.play_tracks(ids, int(body.get("index", 0)), float(body.get("position", 0)))
     return z.to_dict()
 
@@ -749,7 +775,22 @@ async def zone_control(zone_id: str, request: Request):
     elif action == "jump":
         await z.jump(int(value))
     elif action == "volume":
-        await z.set_volume(int(value))
+        # older apps send the device's 0-100; it goes through the same safety limits
+        sc = z.vol_scale()
+        await z.set_volume_display(sc.from_number(int(value)) if sc.mode != "native_db" else
+                                   sc.lo + (sc.hi - sc.lo) * int(value) / 100)
+    elif action == "volume_display":
+        await z.set_volume_display(float(value))
+    elif action == "volume_step":
+        # +1 / -1 steps (keyboard, phone buttons): one device step each
+        sc = z.vol_scale()
+        cur = z.vol_display(sc)
+        up = float(value) > 0
+        if cur is not None and sc.mode == "calibrated":
+            # a 0-100 renderer: one step is at least one of its positions, so it always moves
+            await z.set_volume_display(sc.from_number(max(0, min(100, z.volume + (1 if up else -1)))) + (sc.step / 4 if up else -sc.step / 4))
+        elif cur is not None:
+            await z.set_volume_display(cur + sc.step * (1 if up else -1))
     elif action == "mute":
         await z.set_mute(bool(value))
     elif action == "device" and isinstance(z, AgentZone):

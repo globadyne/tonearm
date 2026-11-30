@@ -248,35 +248,87 @@ window.addEventListener("resize", renderPosition);
 /* Volume: shown only for zones that can control it (DLNA renderers like the
    Eversolo, AirPlay). Agent zones are bit-perfect, so volume stays on the DAC. */
 let volDragging = false;
+/* Volume in the device's own terms (dB on the Eversolo when it offers or is
+   calibrated for it), capped by the zone's safety limit. */
+const volText = (v, val) => val == null ? "" : v.unit === "dB" ? `${val > 0 ? "+" : ""}${(+val).toFixed(v.step < 1 ? 1 : 0)} dB` : `${Math.round(val)}`;
 function renderVolume(box, z) {
   if (!box) return;
-  if (!z || z.volume == null || z.volume < 0) {
+  const v = z?.vol;
+  if (!z || !v) {
     box.innerHTML = z && z.kind === "agent" ? `<span class="faint small">Volume on your DAC</span>`
       : z && z.kind === "phone" ? `<span class="faint small">Volume on the phone</span>` : "";
     box.dataset.zone = "";
     return;
   }
-  if (box.dataset.zone !== z.id || !box.firstChild) {
-    box.dataset.zone = z.id;
+  const key = `${z.id}|${v.min}|${v.max}|${v.step}|${v.unit}`;
+  if (box.dataset.zone !== key || !box.firstChild) {
+    box.dataset.zone = key;
     box.innerHTML = `<button class="mute" aria-label="Mute" aria-pressed="false"><svg class="icon"><use href="#i-vol"/></svg></button>
-      <input type="range" class="vol" min="0" max="100" step="1" aria-label="Volume on ${esc(z.name)}"><span class="vol-n"></span>`;
+      <input type="range" class="vol" min="${v.min}" max="${v.max}" step="${v.step}" aria-label="Volume on ${esc(z.name)}"><span class="vol-n"></span>`;
     const range = box.querySelector("input");
     let t;
     range.addEventListener("pointerdown", () => volDragging = true);
     range.addEventListener("input", () => {
-      box.querySelector(".vol-n").textContent = range.value;
-      clearTimeout(t); t = setTimeout(() => control("volume", +range.value), 120);
+      box.querySelector(".vol-n").textContent = volText(v, +range.value);
+      clearTimeout(t); t = setTimeout(() => zoneControl(z.id, "volume_display", +range.value), 150);
     });
-    range.addEventListener("change", () => { volDragging = false; control("volume", +range.value); });
-    box.querySelector(".mute").onclick = () => control("mute", !zone()?.muted);
+    range.addEventListener("change", () => { volDragging = false; zoneControl(z.id, "volume_display", +range.value); });
+    range.addEventListener("keydown", (e) => {         // arrow keys: one device step
+      if (["ArrowUp", "ArrowRight", "ArrowDown", "ArrowLeft"].includes(e.key)) {
+        e.preventDefault(); zoneControl(z.id, "volume_step", e.key === "ArrowUp" || e.key === "ArrowRight" ? 1 : -1);
+      }
+    });
+    box.querySelector(".mute").onclick = () => zoneControl(z.id, "mute", !S.zones[z.id]?.muted);
   }
   const range = box.querySelector("input");
-  if (!volDragging) range.value = z.volume;
-  box.querySelector(".vol-n").textContent = z.muted ? "Muted" : z.volume;
+  if (!volDragging && v.value != null) range.value = v.value;
+  box.querySelector(".vol-n").textContent = z.muted ? "Muted" : volText(v, v.value);
+  box.title = v.limit != null ? `Safety limit ${volText(v, v.limit)}` : "";
+  box.classList.toggle("limited", v.limit != null);
   const m = box.querySelector(".mute");
   m.setAttribute("aria-pressed", z.muted ? "true" : "false");
   m.querySelector("use").setAttribute("href", z.muted ? "#i-mute" : "#i-vol");
   box.classList.toggle("is-muted", !!z.muted);
+  if (z.vol_note && z.vol_note !== box.dataset.note) { box.dataset.note = z.vol_note; toast(z.vol_note); }
+  if (!z.vol_note) box.dataset.note = "";
+}
+
+/* Settings → Zones → Volume: dB display, the device's step size, safety limits */
+async function renderVolumePanel(el, z) {
+  if (!z) return;
+  const r = await api(`/api/zones/${encodeURIComponent(z.id)}/volume`);
+  const st = r.settings, sc = r.scale || {};
+  const unit = sc.unit || "";
+  const num = (name, val, attrs = "") => `<input type="number" name="${name}" value="${val ?? ""}" ${attrs} style="width:7.5em">`;
+  el.innerHTML = `<details class="drawer vol-panel" ${st.limit != null ? "" : ""}>
+    <summary><span class="d-title">Volume</span><span class="d-sum">${esc(sc.mode === "native_db" ? "dB, from the device" : sc.mode === "calibrated" ? "dB, calibrated" : "0–100")}${st.limit != null ? ` · limit ${esc(volText(sc, st.limit))}` : " · no safety limit"}</span></summary>
+    <form class="dsp-form">
+      <label class="field">Show volume as<select name="display">
+        <option value="auto" ${st.display === "auto" ? "selected" : ""}>Automatic${r.native_db ? " (dB, the device reports it)" : " (0–100)"}</option>
+        <option value="db" ${st.display === "db" ? "selected" : ""}>dB, like the device's display</option>
+        <option value="number" ${st.display === "number" ? "selected" : ""}>0–100</option></select></label>
+      ${sc.mode === "calibrated" ? `<p class="faint small">This renderer only takes 0–100 over DLNA. Tell Tonearm what those mean on its display: set the volume to 0 and to 100 here and read the dB on the device.</p>
+        <div class="two"><label class="field">0 is (dB)${num("db_min", st.db_min, 'step="0.5"')}</label><label class="field">100 is (dB)${num("db_max", st.db_max, 'step="0.5"')}</label></div>` : ""}
+      ${sc.mode !== "number" ? `<label class="field">Step size on the device (dB)<select name="db_step">${[0.5, 1, 2].map((x) => `<option value="${x}" ${+st.db_step === x ? "selected" : ""}>${x} dB</option>`).join("")}</select></label>` : ""}
+      <h3 style="margin:10px 0 0;font-size:16px">Safety limits</h3>
+      <div class="two">
+        <label class="field">Never louder than ${unit ? "(dB)" : "(0–100)"}${num("limit", st.limit, `step="${sc.step || 1}"`)}</label>
+        <label class="field">Start playback no louder than${num("start_max", st.start_max, `step="${sc.step || 1}"`)}</label>
+      </div>
+      <label class="field">Largest single increase ${unit ? "(dB)" : ""}${num("max_raise", st.max_raise, `step="${sc.step || 1}" min="0"`)}</label>
+      <label class="check"><input type="checkbox" name="enforce" ${st.enforce ? "checked" : ""}> If it's turned up past the limit on the device itself, turn it back down</label>
+      <p class="faint small">Limits apply to every app and phone. Leave a field empty for no limit.</p>
+    </form></details>`;
+  const form = el.querySelector("form");
+  form.onchange = async (e) => {
+    const f = form, val = (n) => f[n] && f[n].value !== "" ? +f[n].value : null;
+    const body = { display: f.display.value, enforce: f.enforce.checked, limit: val("limit"), start_max: val("start_max"), max_raise: val("max_raise") };
+    if (f.db_min) { body.db_min = val("db_min"); body.db_max = val("db_max"); }
+    if (f.db_step) body.db_step = +f.db_step.value;
+    try { await api(`/api/zones/${encodeURIComponent(z.id)}/volume`, { method: "PUT", body }); toast("Volume settings saved"); }
+    catch (err) { toast(err.message); }
+    if (e.target.name === "display") renderVolumePanel(el, S.zones[z.id]);
+  };
 }
 
 async function openArtPicker(albumId) {
@@ -601,13 +653,13 @@ function zoneCard(z) {
         ${np ? `<button class="icon-btn" data-zc="${esc(z.id)}" data-act="previous" aria-label="Previous on ${esc(z.name)}"><svg class="icon"><use href="#i-prev"/></svg></button>
         <button class="icon-btn play" data-zc="${esc(z.id)}" data-act="toggle" aria-label="${playing ? "Pause" : "Play"} on ${esc(z.name)}"><svg class="icon"><use href="${playing ? "#i-pause" : "#i-play"}"/></svg></button>
         <button class="icon-btn" data-zc="${esc(z.id)}" data-act="next" aria-label="Next on ${esc(z.name)}"><svg class="icon"><use href="#i-next"/></svg></button>` : ""}
-        ${z.volume != null && z.volume >= 0 ? `<label class="zc-vol"><span class="sr">Volume on ${esc(z.name)}</span><input type="range" min="0" max="100" value="${z.volume}" data-zvol="${esc(z.id)}"></label>` : `<span class="grow"></span>`}
+        ${z.vol ? `<label class="zc-vol"><span class="sr">Volume on ${esc(z.name)}</span><input type="range" min="${z.vol.min}" max="${z.vol.max}" step="${z.vol.step}" value="${z.vol.value ?? z.vol.min}" data-zvol="${esc(z.id)}"><span class="faint small">${esc(volText(z.vol, z.vol.value))}</span></label>` : `<span class="grow"></span>`}
         ${cur ? `<a class="btn small-btn" href="#/now">Now playing</a>` : `<button class="btn small-btn" data-zsel="${esc(z.id)}" ${z.online ? "" : "disabled"}>Control here</button>`}
       </footer></article>`;
 }
 function bindZoneCards(root, rerender) {
   root.querySelectorAll("[data-zc]").forEach((b) => b.onclick = () => zoneControl(b.dataset.zc, b.dataset.act));
-  root.querySelectorAll("[data-zvol]").forEach((r) => r.onchange = () => zoneControl(r.dataset.zvol, "volume", +r.value));
+  root.querySelectorAll("[data-zvol]").forEach((r) => r.onchange = () => zoneControl(r.dataset.zvol, "volume_display", +r.value));
   root.querySelectorAll("[data-zsel]").forEach((b) => b.onclick = () => {
     S.zoneId = b.dataset.zsel; store.set("zone", S.zoneId); renderZoneButton(); renderTransport(); rerender();
   });
@@ -1298,7 +1350,8 @@ async function renderSettings() {
       <span class="grow"><div>${esc(z.name)}</div><div class="faint" style="font-size:14px">${zoneSubtitle(z)}</div>
         ${z.kind === "agent" && z.details?.devices?.length ? `<label class="field" style="margin-top:6px">Output device
           <select data-agent-dev="${esc(z.id)}">${z.details.devices.map((d) => `<option value="${esc(d.id)}" ${d.id === z.details.device ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select></label>` : ""}
-        ${z.kind === "agent" ? `<div class="dsp-panel" data-dsp-zone="${esc(z.id)}"></div>` : ""}</span></li>`).join("")}</ul>` : ""}
+        ${z.kind === "agent" ? `<div class="dsp-panel" data-dsp-zone="${esc(z.id)}"></div>` : ""}
+        ${z.vol ? `<div class="dsp-panel" data-vol-zone="${esc(z.id)}"></div>` : ""}</span></li>`).join("")}</ul>` : ""}
     <p class="muted" style="margin-top:10px">DLNA renderers and Apple TVs are found automatically. If one doesn't appear, add its description URL to TONEARM_RENDERERS on the server. Windows PCs join when Tonearm Agent runs on them.</p>`;
   view.querySelectorAll("[data-theme-id]").forEach((b) => b.onclick = () => {
     applyTheme(b.dataset.themeId || null);
@@ -1313,6 +1366,7 @@ async function renderSettings() {
     try { await saveFolders(keep); toast("Folder removed from the library"); renderSettings(); } catch (e) { toast(e.message); }
   });
   view.querySelectorAll("[data-dsp-zone]").forEach((el) => renderDsp(el, S.zones[el.dataset.dspZone]));
+  view.querySelectorAll("[data-vol-zone]").forEach((el) => renderVolumePanel(el, S.zones[el.dataset.volZone]));
   view.querySelectorAll("[data-agent-dev]").forEach((sel) => sel.onchange = async () => {
     await api(`/api/zones/${encodeURIComponent(sel.dataset.agentDev)}/control`, { method: "POST", body: { action: "device", value: sel.value } });
     toast("Output device changed");

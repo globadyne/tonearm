@@ -380,24 +380,62 @@ class UpnpZone(Zone):
         if not self._poller or self._poller.done():
             self._poller = asyncio.create_task(self._poll())
 
+    async def _apply_display(self, x: float, sc):
+        if sc.mode == "native_db" and RC in self.r.services:
+            self._volume_busy = True
+            try:
+                await self.r.call(RC, "SetVolumeDB", {"Channel": "Master", "DesiredVolume": int(round(x * 256))})
+                self.volume_db = x
+                if self.muted:
+                    await self.set_mute(False)
+            finally:
+                self._volume_busy = False
+        else:
+            await self.set_volume(sc.to_number(x))
+
+    async def _probe_db(self):
+        """Does the renderer take volume in dB? (GetVolumeDBRange, 1/256 dB units)."""
+        self._db_probed = True
+        try:
+            r = await self.r.call(RC, "GetVolumeDBRange", {"Channel": "Master"})
+            lo, hi = int(r.get("MinValue")) / 256, int(r.get("MaxValue")) / 256
+            if hi > lo:
+                self._native_db = (lo, hi)
+                self.details["volume_db_range"] = [lo, hi]
+        except Exception:
+            self._native_db = None
+
     async def _sync_volume(self) -> bool:
         """Read volume/mute from the renderer, so changes made on the device show up here."""
         if RC not in self.r.services or self.volume == -1:
             return False
+        if not getattr(self, "_db_probed", False):
+            await self._probe_db()
         try:
             v = await self.r.call(RC, "GetVolume", {"Channel": "Master"})
             vol = int(v.get("CurrentVolume") or 0)
         except Exception:
             self.volume = -1   # fixed output / not supported
             return True
+        db_changed = False
+        if self._native_db:
+            try:
+                d = await self.r.call(RC, "GetVolumeDB", {"Channel": "Master"})
+                db = int(d.get("CurrentVolume")) / 256
+                db_changed = db != self.volume_db
+                self.volume_db = db
+            except Exception:
+                pass
         muted = self.muted
         try:
             m = await self.r.call(RC, "GetMute", {"Channel": "Master"})
             muted = str(m.get("CurrentMute")) in ("1", "true", "True")
         except Exception:
             pass
-        changed = (vol, muted) != (self.volume, self.muted)
+        changed = (vol, muted) != (self.volume, self.muted) or db_changed
         self.volume, self.muted = vol, muted
+        if changed and await self.enforce_volume_limit():
+            return True
         return changed
 
     async def _poll(self):

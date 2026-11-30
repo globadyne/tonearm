@@ -192,7 +192,20 @@ async def control(req):
         return resp(action, svc, f"<CurrentVolume>{st['vol']}</CurrentVolume>")
     elif action == "SetVolume":
         st["vol"] = int(g("DesiredVolume"))
+        st["db"] = None
         log.append(("vol", st["vol"]))
+    elif action in ("GetVolumeDBRange", "GetVolumeDB", "SetVolumeDB") and not os.environ.get("FAKE_DB"):
+        return fault(401, "Invalid Action")
+    elif action == "GetVolumeDBRange":      # FAKE_DB=1: a renderer that speaks dB (-99.5 .. 0)
+        return resp(action, svc, f"<MinValue>{int(-99.5 * 256)}</MinValue><MaxValue>0</MaxValue>")
+    elif action == "GetVolumeDB":
+        db = st.get("db") if st.get("db") is not None else (st["vol"] - 100) * 0.995
+        return resp(action, svc, f"<CurrentVolume>{int(round(db * 256))}</CurrentVolume>")
+    elif action == "SetVolumeDB":
+        db = int(g("DesiredVolume")) / 256
+        st["db"] = db
+        st["vol"] = max(0, min(100, round(100 + db / 0.995)))
+        log.append(("voldb", db))
     elif action == "GetMute":
         return resp(action, svc, f"<CurrentMute>{st['mute']}</CurrentMute>")
     elif action == "SetMute":
@@ -205,6 +218,7 @@ async def control(req):
 
 async def knob(req):
     st["vol"] = int(req.query["v"])
+    st["db"] = None
     return web.json_response({"vol": st["vol"]})
 
 

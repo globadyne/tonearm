@@ -685,3 +685,9 @@ details.drawer { border-top-color: color-mix(in srgb, var(--line) 70%, transpare
 .stat-tile:hover { transform: translateY(-2px); box-shadow: var(--shadow-s); }
 .stat-tile b { font: 600 30px/1 var(--title); color: var(--text); }
 .stat-tile span { color: var(--muted); font-size: 13px; }
+
+.vol-n { min-width: 4.6em; text-align: right; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.volbox.limited .vol { accent-color: var(--amber); }
+.zc-vol { align-items: center; gap: 8px; }
+.zc-vol .small { white-space: nowrap; }
+.vol-panel h3 { font-family: var(--title); }

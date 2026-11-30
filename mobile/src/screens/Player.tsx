@@ -14,22 +14,31 @@ export function zoneIcon(kind?: string): any {
   return kind === "airplay" ? "tv-outline" : kind === "agent" ? "desktop-outline" : kind === "phone" ? "phone-portrait-outline" : "radio-outline";
 }
 
-/** Volume for zones Tonearm controls (Eversolo over DLNA, AirPlay). */
+const volText = (v: any, x: number | null) => x == null ? "" : v.unit === "dB" ? `${x > 0 ? "+" : ""}${x.toFixed(v.step < 1 ? 1 : 0)} dB` : `${Math.round(x)}`;
+
+/** Volume for zones Tonearm controls (the Eversolo over DLNA, AirPlay), in the
+ *  device's own terms (dB when it offers or is calibrated for it), capped by
+ *  the zone's safety limit on the server. */
 export function Volume({ zone }: { zone: Zone }) {
   const t = useTheme();
+  const v: any = (zone as any).vol;
   const [drag, setDrag] = useState<number | null>(null);
   const w = useRef(1);
   const timer = useRef<any>(null);
-  if (zone.volume == null || zone.volume < 0) {
+  if (!v) {
     return zone.kind === "agent" ? <Faint size={13}>Volume on your DAC</Faint>
       : zone.kind === "phone" ? <Faint size={13}>Volume on the phone</Faint> : null;
   }
-  const v = drag ?? zone.volume;
-  const send = (n: number) => { clearTimeout(timer.current); timer.current = setTimeout(() => control("volume", n), 120); };
-  const at = (x: number) => Math.round(Math.min(100, Math.max(0, (x / w.current) * 100)));
+  const span = (v.max - v.min) || 1;
+  const cur = drag ?? v.value ?? v.min;
+  const pct = Math.max(0, Math.min(100, ((cur - v.min) / span) * 100));
+  const snap = (x: number) => Math.round((x - v.min) / v.step) * v.step + v.min;
+  const at = (px: number) => snap(v.min + Math.min(1, Math.max(0, px / w.current)) * span);
+  const zc = (action: string, value: any) => api(`/api/zones/${encodeURIComponent(zone.id)}/control`, { body: { action, value } }).catch(() => {});
+  const send = (x: number) => { clearTimeout(timer.current); timer.current = setTimeout(() => zc("volume_display", x), 150); };
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, maxWidth: 260 }}>
-      <Pressable onPress={() => { tap(); control("mute", !zone.muted); }} hitSlop={8} accessibilityLabel={zone.muted ? "Unmute" : "Mute"}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, maxWidth: 280 }}>
+      <Pressable onPress={() => { tap(); zc("mute", !zone.muted); }} hitSlop={8} accessibilityLabel={zone.muted ? "Unmute" : "Mute"}>
         <Icon name={zone.muted ? "volume-mute" : "volume-medium"} size={20} color={zone.muted ? t.rose : t.muted} />
       </Pressable>
       <View style={{ flex: 1, height: 32, justifyContent: "center" }}
@@ -37,16 +46,16 @@ export function Volume({ zone }: { zone: Zone }) {
         onStartShouldSetResponder={() => true} onMoveShouldSetResponder={() => true}
         onResponderGrant={(e) => { const n = at(e.nativeEvent.locationX); setDrag(n); send(n); }}
         onResponderMove={(e) => { const n = at(e.nativeEvent.locationX); setDrag(n); send(n); }}
-        onResponderRelease={() => { if (drag != null) control("volume", drag); setDrag(null); }}
-        accessibilityRole="adjustable" accessibilityLabel={`Volume on ${zone.name}`} accessibilityValue={{ min: 0, max: 100, now: v }}
+        onResponderRelease={() => { if (drag != null) zc("volume_display", drag); setDrag(null); }}
+        accessibilityRole="adjustable" accessibilityLabel={`Volume on ${zone.name}`} accessibilityValue={{ text: volText(v, cur) }}
         accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
-        onAccessibilityAction={(e) => control("volume", Math.min(100, Math.max(0, zone.volume + (e.nativeEvent.actionName === "increment" ? 2 : -2))))}>
+        onAccessibilityAction={(e) => zc("volume_step", e.nativeEvent.actionName === "increment" ? 1 : -1)}>
         <View style={{ height: 4, borderRadius: 2, backgroundColor: t.waveBg, opacity: zone.muted ? 0.5 : 1 }}>
-          <View style={{ width: `${v}%`, height: 4, borderRadius: 2, backgroundColor: t.accent }} />
+          <View style={{ width: `${pct}%`, height: 4, borderRadius: 2, backgroundColor: t.accent }} />
         </View>
-        <View pointerEvents="none" style={{ position: "absolute", left: `${v}%`, marginLeft: -8, width: 16, height: 16, borderRadius: 8, backgroundColor: t.text }} />
+        <View pointerEvents="none" style={{ position: "absolute", left: `${pct}%`, marginLeft: -8, width: 16, height: 16, borderRadius: 8, backgroundColor: t.text }} />
       </View>
-      <Muted size={13} style={{ width: 30, textAlign: "right" }}>{zone.muted ? "–" : v}</Muted>
+      <Muted size={13} style={{ minWidth: 56, textAlign: "right" }}>{zone.muted ? "Muted" : volText(v, cur)}</Muted>
     </View>
   );
 }

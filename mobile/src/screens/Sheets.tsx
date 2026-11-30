@@ -77,7 +77,7 @@ export function ZoneSheet({ visible, onClose }: { visible: boolean; onClose: () 
           </Pressable>
         );
       }) : <Muted style={{ padding: 12 }}>No zones yet. Tonearm finds DLNA renderers, Apple TVs and Tonearm players on your network.</Muted>}
-      {cur && cur.volume >= 0 ? (
+      {cur && (cur as any).vol ? (
         <View style={{ padding: 12, gap: 8 }}>
           <Faint size={13}>Volume on {cur.name}</Faint>
           <Volume zone={cur} />
