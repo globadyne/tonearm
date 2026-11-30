@@ -82,7 +82,16 @@ class AgentZone(Zone):
         await self._send_json({"type": "flush", "session": self.session})
         self._feeder = asyncio.create_task(self._feed(Program(self.track_at, "native", index, position),
                                                       self.session))
+        asyncio.create_task(self._watchdog(self.session))
         self.notify()
+
+    async def _watchdog(self, session: int):
+        """If the player never reports playing, say so instead of spinning silently."""
+        await asyncio.sleep(10)
+        if self.session == session and self.state == "buffering" and not self.error:
+            self.error = (f"{self.name} didn't start playing. Check the Tonearm player window on that PC "
+                          f"and that no other app is using the {self.device_name() or 'audio device'}.")
+            self.notify()
 
     async def _feed(self, program: Program, session: int):
         seg_no = 0
@@ -135,7 +144,9 @@ class AgentZone(Zone):
                 self.state = "stopped"
                 self.set_position(0, playing=False)
             if state == "format_error":
-                self.error = msg.get("message") or "device rejected format"
+                fmt = seg["sp"]["output"] if seg else "this format"
+                self.error = (f"{self.device_name() or 'The output device'} refused {fmt} in exclusive mode. "
+                              f"({msg.get('message') or 'no details'})")
             if (self.index, self.state) != prev or state in ("ended", "format_error"):
                 self.notify()
         elif t == "devices":

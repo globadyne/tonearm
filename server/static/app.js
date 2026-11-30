@@ -98,6 +98,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeZones
 function zoneSubtitle(z) {
   const parts = [];
   if (!z.online) return `<span class="off">Offline</span>`;
+  if (z.error) return `<span class="off">${esc(z.error)}</span>`;
   if (z.kind === "upnp") parts.push(z.details?.model || "DLNA renderer", z.native_dsd ? "native DSD" : "PCM only", z.details?.gapless === false ? "gaps between tracks" : "gapless");
   if (z.kind === "airplay") parts.push("AirPlay, up to 16/44.1");
   if (z.kind === "agent") parts.push("Tonearm Agent", "bit-perfect, DSD via DoP");
@@ -188,6 +189,9 @@ async function renderTransport() {
   const z = zone(), t = z?.now_playing;
   $("#t-title").textContent = t ? t.title : z ? "Nothing playing" : "No zone selected";
   $("#t-artist").textContent = t ? `${t.artist} — ${t.album}` : z ? z.name : "Tap the speaker icon to choose a zone";
+  // problems at the endpoint (device refused a format, player not responding) show here
+  $("#t-artist").classList.toggle("t-error", !!z?.error);
+  if (z?.error) $("#t-artist").textContent = z.error;
   const img = $("#t-art");
   if (t?.album_id) { img.src = art(t.album_id); img.style.visibility = ""; img.onerror = () => img.style.visibility = "hidden"; }
   else img.removeAttribute("src");
@@ -958,6 +962,7 @@ async function renderNow() {
   }
   const sp = z.signal_path || {};
   const album = await api(`/api/album/${encodeURIComponent(t.album_id)}`).catch(() => null);
+  const errBox = z.error ? `<p class="lk-err" style="font-size:15px">${esc(z.error)}</p>` : "";
   const qcol = { "bit-perfect": "var(--amber)", lossless: "var(--paper)", converted: "var(--rose)" }[sp.quality] || "var(--faint)";
   view.innerHTML = `<div class="np">
     <div>${album ? cover(album, "l") : ""}</div>
@@ -966,6 +971,7 @@ async function renderNow() {
       <div style="font-size:20px;margin-top:6px">${esc(t.artist)}</div>
       <div class="muted" style="margin-top:2px;display:flex;gap:14px;flex-wrap:wrap"><a href="#/album/${encodeURIComponent(t.album_id)}">${esc(t.album)}</a>${album?.versions > 1 ? `<a href="#/work/${encodeURIComponent(album.work_id)}">Compare ${album.versions} versions</a>` : ""}</div>
       ${album ? lineageHTML(album.curation.lineage) : ""}
+      ${errBox}
       <canvas class="big-wave" id="np-wave" aria-label="Seek" role="slider" tabindex="0"></canvas>
       <div class="muted" id="np-pos" style="margin-top:6px"></div>
       <div class="volbox" id="np-vol" style="margin-top:14px"></div>

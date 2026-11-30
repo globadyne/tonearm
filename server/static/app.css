@@ -422,3 +422,4 @@ details.sidecar pre {
 .fp-dir:hover { background: var(--surface-2); }
 .fp-foot { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-top: 10px; }
 .grid > .empty { grid-column: 1 / -1; }
+.t-meta .ta.t-error { color: var(--rose); white-space: normal; }
