@@ -250,7 +250,8 @@ def art_preview(album_id: str, source: str, size: int = 300):
     data = art_bytes(source)
     if not data:
         raise HTTPException(404)
-    img = Image.open(BytesIO(data)).convert("RGB")
+    from .library import open_scaled
+    img = open_scaled(data, min(size, 800))
     img.thumbnail((min(size, 800), min(size, 800)))
     out = BytesIO()
     img.save(out, "JPEG", quality=82)

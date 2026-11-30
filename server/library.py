@@ -28,6 +28,20 @@ import mutagen
 import numpy as np
 from PIL import Image
 
+# Artwork comes from the user's own folders, and archival scans can be huge
+# (600 dpi sleeve scans exceed 100 megapixels). Allow up to 400 MP instead of
+# Pillow's default ~89 MP, which warns and then refuses at twice that.
+Image.MAX_IMAGE_PIXELS = 400_000_000
+
+
+def open_scaled(data: bytes, max_side: int) -> "Image.Image":
+    """Open an image for resizing. JPEGs are decoded at a reduced scale directly
+    (much faster and lighter on memory for huge scans)."""
+    img = Image.open(io.BytesIO(data))
+    if img.format == "JPEG":
+        img.draft("RGB", (max_side, max_side))
+    return img.convert("RGB")
+
 from . import config
 
 log = logging.getLogger("tonearm.library")
@@ -495,7 +509,7 @@ def art_bytes(source: str) -> bytes | None:
 
 def save_art(album_id: str, data: bytes) -> bool:
     try:
-        img = Image.open(io.BytesIO(data)).convert("RGB")
+        img = open_scaled(data, 1200)
         big = img.copy()
         big.thumbnail((1200, 1200))
         big.save(config.ART_DIR / f"{album_id}.jpg", "JPEG", quality=90)
