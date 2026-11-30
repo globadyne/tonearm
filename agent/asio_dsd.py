@@ -400,6 +400,7 @@ class AsioDsdOutput:
             self.drv = None                  # late callbacks become no-ops
             drv.dispose_buffers()
             drv.set_dsd(False)               # leave the driver in PCM mode for other apps
+            drv.set_rate(44100.0)            # some drivers only leave DSD mode on a PCM rate change
         except Exception:
             pass
         try:

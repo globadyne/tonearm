@@ -102,6 +102,14 @@ class AgentZone(Zone):
             self.notify()
 
     async def _feed(self, program: Program, session: int):
+        try:
+            await self._feed_inner(program, session)
+        finally:
+            # stop decoders and the upsampler for this program right away
+            # (a cancelled async generator isn't closed until garbage collection)
+            await program.close()
+
+    async def _feed_inner(self, program: Program, session: int):
         seg_no = 0
         try:
             async for seg in program.segments():
