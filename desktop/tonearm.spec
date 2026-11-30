@@ -13,6 +13,9 @@ engine = f"tonearm-dsp-macos-{ARCH}" if MAC else "tonearm-dsp-windows-x64.exe"
 
 datas = [(os.path.join(ROOT, "server", "static"), "server/static")]
 binaries = [(os.path.join(ROOT, "dsp", "bin", engine), "dsp/bin")]   # a binary: kept executable, and signed on a Mac
+_rust_player = os.path.join(ROOT, "player", "bin", "tonearm-player-windows-x64.exe")
+if not MAC and os.path.exists(_rust_player):
+    binaries.append((_rust_player, "player/bin"))      # the Rust player, chosen in the tray menu
 # every module of the server, listed from the files (it's imported lazily in places)
 server_mods = []
 for dirpath, _, files in os.walk(os.path.join(ROOT, "server")):

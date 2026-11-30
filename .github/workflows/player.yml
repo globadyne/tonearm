@@ -1,0 +1,76 @@
+# Builds the Rust player (tonearm-player) for Windows, checks it against the
+# Python player on the same music (the test "DAC" must receive identical bytes),
+# and commits the program to player/bin so the Windows app can bundle it.
+name: Rust player
+
+on:
+  push:
+    paths: ["player/**", "agent/**", "tests/player_compare.py", ".github/workflows/player.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: player
+        run: cargo build --release
+      - name: List output devices
+        run: player/target/release/tonearm-player.exe --list
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the server
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r agent/requirements.txt
+      - name: Same bytes as the Python player
+        shell: bash
+        run: |
+          set -e
+          W="$RUNNER_TEMP/pc"; mkdir -p "$W"
+          python tests/player_compare.py --make-library "$W/lib"
+          export TONEARM_MUSIC="$W/lib" TONEARM_DATA="$W/data" TONEARM_DSP="$PWD/dsp/bin/tonearm-dsp-windows-x64.exe"
+          export TONEARM_TEST_RATES=44100,96000 TONEARM_TEST_DSD_RATES=2822400,5644800 APPDATA="$W/app"
+          python -m server.main > "$W/server.log" 2>&1 &
+          for i in $(seq 60); do curl -sf http://127.0.0.1:8686/api/albums | grep -q Hi-Res && break; sleep 1; done
+          sleep 3
+          TONEARM_TEST_SINK="$W/sink.raw" python agent/tonearm_agent.py --null --server 127.0.0.1:8686 --name PC > "$W/py.log" 2>&1 &
+          PY=$!
+          sleep 4
+          python tests/player_compare.py --sink "$W/sink.raw" --out "$W/python"
+          kill $PY; sleep 3
+          TONEARM_TEST_SINK="$W/sink.raw" player/target/release/tonearm-player.exe --null --server 127.0.0.1:8686 --name PC > "$W/rs.log" 2>&1 &
+          sleep 4
+          python tests/player_compare.py --sink "$W/sink.raw" --out "$W/rust"
+          python tests/player_compare.py --compare "$W/python" "$W/rust" || { cat "$W/rs.log"; tail -50 "$W/server.log"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tonearm-player-windows-x64
+          path: player/target/release/tonearm-player.exe
+
+  commit:
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tonearm-player-windows-x64
+          path: out
+      - name: Commit the player to player/bin
+        run: |
+          mkdir -p player/bin
+          cp out/tonearm-player.exe player/bin/tonearm-player-windows-x64.exe
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add player/bin
+          git diff --cached --quiet || git commit -m "Prebuilt Rust player from ${GITHUB_SHA::7}"
+          git pull --rebase
+          git push

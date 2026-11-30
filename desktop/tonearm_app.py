@@ -140,18 +140,32 @@ def run_server():
     server_main.main()
 
 
+def player_args(extra: list[str] | None = None) -> list[str]:
+    url = server_url()
+    if url == URL:
+        # the server on this PC: quit together with it
+        return ["--server", f"127.0.0.1:{PORT}", "--follow-server", *(extra or [])]
+    # a server on another computer: keep reconnecting if it restarts
+    return ["--server", url.split("://", 1)[1], *(extra or [])]
+
+
+def rust_player() -> Path | None:
+    """The Rust player (Windows), when it's bundled and chosen in the tray menu."""
+    if os.name != "nt" or load_cfg().get("player_engine") != "rust":
+        return None
+    for p in (HERE / "player" / "bin" / "tonearm-player-windows-x64.exe",
+              HERE / "player" / "target" / "release" / "tonearm-player.exe"):
+        if p.exists():
+            return p
+    return None
+
+
 def run_player(extra: list[str]):
     _log_to("player")
     _hide_child_consoles()
     sys.path.insert(0, str(HERE / "agent"))
     import tonearm_agent
-    url = server_url()
-    if url == URL:
-        # the server on this PC: quit together with it
-        sys.argv = ["tonearm_agent", "--server", f"127.0.0.1:{PORT}", "--follow-server", *extra]
-    else:
-        # a server on another computer: keep reconnecting if it restarts
-        sys.argv = ["tonearm_agent", "--server", url.split("://", 1)[1], *extra]
+    sys.argv = ["tonearm_agent", *player_args(extra)]
     tonearm_agent.main()
 
 
@@ -295,6 +309,14 @@ class Tray:
     def start(self, which: str):
         p = self.procs.get(which)
         if p and p.poll() is None:
+            return
+        rust = rust_player() if which == "player" else None
+        if rust:
+            # the Rust player: its own program, logging to the same place
+            LOGS.mkdir(parents=True, exist_ok=True)
+            log = open(LOGS / "player.log", "a", encoding="utf-8", errors="ignore")
+            self.procs[which] = subprocess.Popen([str(rust), *player_args()], cwd=str(HERE), stdout=log, stderr=log,
+                                                 creationflags=NO_WINDOW)
             return
         self.procs[which] = subprocess.Popen(self._cmd(f"--{which}"), cwd=str(HERE),
                                              creationflags=NO_WINDOW if os.name == "nt" else 0)
@@ -454,6 +476,30 @@ class Tray:
             items.append(pystray.MenuItem("Choose or enter a server…", choose_server))
             return items
 
+        def use_engine(engine: str):
+            def go(icon, item):
+                if self.cfg.get("player_engine", "python") == engine:
+                    return
+                self.cfg["player_engine"] = engine
+                save_cfg(self.cfg)
+                p = self.procs.pop("player", None)
+                if p and p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                if "player" in self.wanted():
+                    self.start("player")
+                self.notify("Using the new player (Rust)" if engine == "rust" else "Using the standard player")
+            return go
+
+        def engine_items():
+            return [pystray.MenuItem("Standard", use_engine("python"), radio=True,
+                                     checked=lambda i: self.cfg.get("player_engine", "python") != "rust"),
+                    pystray.MenuItem("New, in Rust (beta)", use_engine("rust"), radio=True,
+                                     checked=lambda i: self.cfg.get("player_engine") == "rust")]
+
         def toggle_autostart(icon, item):
             self.set_autostart(not self.autostart_on())
 
@@ -479,6 +525,7 @@ class Tray:
             pystray.MenuItem("Open Tonearm", open_app, default=True),
             pystray.MenuItem("Open in browser", open_browser),
             pystray.MenuItem("Library server", pystray.Menu(server_items)),
+            pystray.MenuItem("Player for this PC", pystray.Menu(engine_items), visible=os.name == "nt"),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Open at login" if MAC else "Start with Windows", toggle_autostart, checked=lambda item: self.autostart_on()),
             pystray.MenuItem("Show logs", logs),
