@@ -143,10 +143,13 @@ class AgentZone(Zone):
             if state == "ended":
                 self.state = "stopped"
                 self.set_position(0, playing=False)
-            if state == "format_error":
+            if state == "format_error" and not self.error:
                 fmt = seg["sp"]["output"] if seg else "this format"
-                self.error = (f"{self.device_name() or 'The output device'} refused {fmt} in exclusive mode. "
+                self.error = (f"{self.device_name() or 'The output device'} refused {fmt}. "
                               f"({msg.get('message') or 'no details'})")
+                # stop sending audio the device can't play
+                asyncio.create_task(self._cancel_feeder())
+                self.state = "stopped"
             if (self.index, self.state) != prev or state in ("ended", "format_error"):
                 self.notify()
         elif t == "devices":

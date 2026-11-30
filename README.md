@@ -203,9 +203,11 @@ under heavy PC load.
 
 ## Windows player (Tonearm Agent)
 
-The player plays bit-perfect through WASAPI exclusive mode, which bypasses the
-Windows mixer: no resampling, volume or effects. DSD is sent as DoP, which nearly
-every DSD-capable USB DAC accepts.
+The player plays bit-perfect through your DAC's ASIO driver, if it has one, or
+WASAPI exclusive mode. Both bypass the Windows mixer: no resampling, volume or
+effects. DSD is sent as DoP, which nearly every DSD-capable USB DAC accepts.
+ASIO entries are listed first in the Output device menu; if a DAC offers both,
+try ASIO first. (If a faulty ASIO driver causes trouble, set TONEARM_NO_ASIO=1.)
 
 - On the PC running Tonearm, `Start Tonearm.bat` starts it automatically.
 - On any other PC, `Start Player.bat` sets it up and finds the server on the network.

@@ -1,8 +1,9 @@
 """Tonearm Agent: bit-perfect endpoint for Windows (also runs on macOS/Linux).
 
-Plays what Tonearm Core streams to it through WASAPI in exclusive mode, which
-bypasses the Windows mixer: no resampling, no volume, no effects. DSD arrives
-as DoP and reaches the DAC untouched, so a DoP-capable DAC plays it natively.
+Plays what Tonearm Core streams to it through the DAC's ASIO driver, or WASAPI
+in exclusive mode; both bypass the Windows mixer: no resampling, no volume, no
+effects. DSD arrives as DoP and reaches the DAC untouched, so a DoP-capable DAC
+plays it natively.
 
     tonearm_agent.exe --server 192.168.1.20:8686 --device "Holo"
     tonearm_agent.exe --list            (show output devices)
@@ -27,6 +28,12 @@ import uuid
 from pathlib import Path
 
 import numpy as np
+
+# Windows: load the ASIO-capable PortAudio build so DAC makers' ASIO drivers are
+# offered next to WASAPI. Must be set before sounddevice is imported. Set
+# TONEARM_NO_ASIO=1 to skip it if a misbehaving ASIO driver causes trouble.
+if platform.system() == "Windows" and not os.environ.get("TONEARM_NO_ASIO"):
+    os.environ.setdefault("SD_ENABLE_ASIO", "1")
 
 log = logging.getLogger("tonearm-agent")
 VERSION = "1.0"
@@ -87,9 +94,12 @@ class SoundDeviceOutput(Output):
             api = apis[d["hostapi"]]["name"]
             if platform.system() == "Windows" and "WASAPI" not in api and "ASIO" not in api:
                 continue
-            out.append({"id": str(i), "name": f"{d['name']} ({api})", "api": api,
+            label = "ASIO" if "ASIO" in api else ("WASAPI exclusive" if "WASAPI" in api else api)
+            out.append({"id": str(i), "name": f"{d['name']} ({label})", "api": api,
                         "channels": d["max_output_channels"],
                         "default_rate": d["default_samplerate"]})
+        # ASIO first: a DAC's own driver is the most direct path when it has one
+        out.sort(key=lambda d: (0 if "ASIO" in d["api"] else 1, d["name"].lower()))
         return out
 
     @staticmethod
@@ -105,11 +115,11 @@ class SoundDeviceOutput(Output):
             return None
 
     def _extra(self):
-        info = self.sd.query_devices(self.device)
+        info = self.sd.query_devices(int(self.device))
         api = self.sd.query_hostapis(info["hostapi"])["name"]
         if "WASAPI" in api:
             return self.sd.WasapiSettings(exclusive=True)
-        return None
+        return None   # ASIO is exclusive by design; PortAudio pads 16/24-bit into the driver's 32-bit format losslessly
 
     def open(self, fmt: dict, pull):
         """Try container formats that carry the samples unchanged."""
@@ -224,6 +234,7 @@ class Player:
         self._partial = b""
         self.started = False
         self.idle_since = None
+        self.failed: set = set()        # (session, seg) the device refused; their audio is skipped
 
     def _start(self):
         if not self.started and not self.paused:
@@ -252,6 +263,8 @@ class Player:
     def flush(self, session):
         with self.lock:
             self.session = session
+            self.failed.clear()
+            self.error = None
             self.items.clear()
             self.playing_seg = None
             self.seg_frames = 0
@@ -263,7 +276,7 @@ class Player:
 
     def add(self, session, seg, fmt, data):
         with self.lock:
-            if session != self.session:
+            if session != self.session or (session, seg) in self.failed:
                 return
             self.items.append((seg, fmt, data))
             self.buffered += len(data) / (fmt["rate"] * fmt["channels"] * (2 if fmt["sample_fmt"] == "s16le" else 4))
@@ -309,11 +322,12 @@ class Player:
         except Exception as e:
             self.error = str(e)
             self.state = "format_error"
-            log.error("%s", e)
-            with self.lock:   # drop the unplayable segment
-                seg = self.items[0][0]
+            with self.lock:   # drop the unplayable segment, and anything more that arrives for it
+                seg = self.items[0][0] if self.items else None
+                self.failed.add((self.session, seg))
                 while self.items and self.items[0][0] == seg:
                     self.items.popleft()
+            log.error("%s", e)
 
     def _convert(self, data: bytes, fmt) -> bytes:
         """Repack into the device container. Only zero-padding: samples unchanged."""
@@ -438,6 +452,10 @@ async def run(args):
     backend = NullOutput if args.null else SoundDeviceOutput
     devices = backend.list_devices()
     device = args.device or cfg.get("device")
+    # device numbers change when drivers are added (or ASIO is enabled): prefer the saved name
+    if not args.device and cfg.get("device_name"):
+        by_name = [d for d in devices if d["name"] == cfg["device_name"]]
+        device = by_name[0]["id"] if by_name else None
     if device and not any(d["id"] == device for d in devices):
         match = [d for d in devices if device.lower() in d["name"].lower()]
         device = match[0]["id"] if match else None
@@ -449,6 +467,7 @@ async def run(args):
             prefer = [d for d in devices if "WASAPI" in d.get("api", "")] or devices
             device = prefer[0]["id"] if prefer else None
     cfg["device"] = device
+    cfg["device_name"] = next((d["name"] for d in devices if d["id"] == device), None)
     save_config(cfg)
     name = args.name or cfg.get("name") or socket.gethostname()
 
@@ -517,6 +536,7 @@ async def run(args):
                         elif t == "select_device":
                             device = m["device"]
                             cfg["device"] = device
+                            cfg["device_name"] = next((d["name"] for d in devices if d["id"] == device), None)
                             save_config(cfg)
                             player.close_device()
                             player.output = NullOutput() if args.null else SoundDeviceOutput(device)
