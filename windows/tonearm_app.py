@@ -1,8 +1,10 @@
 """Tonearm for Windows: one program with a tray icon, no console windows.
 
 Tonearm.exe            the tray app. Starts the server and this PC's player in
-                       the background, opens Tonearm in the browser, and offers
-                       Open / Start with Windows / Logs / Restart / Quit.
+                       the background, opens the Tonearm window, and offers
+                       Open / Open in browser / Start with Windows / Logs / Restart / Quit.
+Tonearm.exe --window   the Tonearm window: the app in its own desktop window
+                       (Microsoft Edge WebView2, built into Windows 10 and 11)
 Tonearm.exe --server   the library server (what `python -m server.main` runs)
 Tonearm.exe --player   the player for this PC's DAC (agent/tonearm_agent.py)
 
@@ -53,6 +55,31 @@ def run_player(extra: list[str]):
     tonearm_agent.main()
 
 
+def run_window():
+    """Tonearm in its own window instead of a browser tab."""
+    _log_to("window")
+    import webview
+    DATA.mkdir(parents=True, exist_ok=True)
+    win = webview.create_window("Tonearm", URL, width=1320, height=860, min_size=(900, 600),
+                                background_color="#1c1713", text_select=True)
+    # a persistent profile keeps your theme and zone choice between launches
+    webview.start(private_mode=False, storage_path=str(DATA / "window"))
+
+
+def focus_window() -> bool:
+    """Bring an open Tonearm window to the front. True if there was one."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    user32 = ctypes.windll.user32
+    hwnd = user32.FindWindowW(None, "Tonearm")
+    if not hwnd:
+        return False
+    user32.ShowWindow(hwnd, 9)            # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+    return True
+
+
 # ---------------- tray ----------------
 class Tray:
     def __init__(self):
@@ -72,11 +99,12 @@ class Tray:
         self.procs[which] = subprocess.Popen(self._cmd(f"--{which}"), cwd=str(HERE),
                                              creationflags=NO_WINDOW if os.name == "nt" else 0)
 
-    def stop_all(self):
-        for p in self.procs.values():
+    def stop_all(self, keep_window=False):
+        procs = [p for k, p in self.procs.items() if not (keep_window and k == "window")]
+        for p in procs:
             if p.poll() is None:
                 p.terminate()
-        for p in self.procs.values():
+        for p in procs:
             try:
                 p.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -151,6 +179,21 @@ class Tray:
         d.line((44, 8, 54, 28), fill=(237, 228, 214, 255), width=4)   # the tonearm
 
         def open_app(icon=None, item=None):
+            if focus_window():
+                return
+            p = self.procs.get("window")
+            if p and p.poll() is None:
+                return
+            self.procs["window"] = subprocess.Popen(self._cmd("--window"), cwd=str(HERE),
+                                                    creationflags=NO_WINDOW if os.name == "nt" else 0)
+            # no WebView2 on this PC (very old Windows 10): fall back to the browser
+            def check(p=self.procs["window"]):
+                time.sleep(4)
+                if p.poll() not in (None, 0):
+                    webbrowser.open(URL)
+            threading.Thread(target=check, daemon=True).start()
+
+        def open_browser(icon=None, item=None):
             webbrowser.open(URL)
 
         def toggle_autostart(icon, item):
@@ -160,7 +203,7 @@ class Tray:
             os.startfile(LOGS) if os.name == "nt" else webbrowser.open(LOGS.as_uri())
 
         def restart(icon, item):
-            self.stop_all()
+            self.stop_all(keep_window=True)
             self.start("server")
             self.start("player")
             self.notify("Tonearm restarted")
@@ -172,6 +215,7 @@ class Tray:
 
         menu = pystray.Menu(
             pystray.MenuItem("Open Tonearm", open_app, default=True),
+            pystray.MenuItem("Open in browser", open_browser),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Start with Windows", toggle_autostart, checked=lambda item: self.autostart_on()),
             pystray.MenuItem("Show logs", logs),
@@ -206,9 +250,16 @@ def main():
         return run_server()
     if args[:1] == ["--player"]:
         return run_player(args[1:])
+    if args[:1] == ["--window"]:
+        return run_window()
+    if args[:1] == ["--check-window"]:
+        import webview                      # packaging check used by the build
+        from webview.platforms import edgechromium   # noqa: F401
+        return
     if already_running():
-        # a second double-click just opens the app
-        webbrowser.open(URL)
+        # a second double-click just brings up the window
+        if not focus_window():
+            subprocess.Popen(Tray()._cmd("--window"), creationflags=NO_WINDOW if os.name == "nt" else 0)
         return
     Tray().run(open_browser="--background" not in args)
 

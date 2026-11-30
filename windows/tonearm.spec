@@ -16,7 +16,8 @@ for dirpath, _, files in os.walk(os.path.join(ROOT, "server")):
             server_mods.append(rel[:-9] if rel.endswith(".__init__") else rel)
 hidden = server_mods + collect_submodules("uvicorn") + collect_submodules("websockets") + ["tonearm_agent", "asio_dsd"]
 hidden += ["pystray._win32"]
-for pkg in ("imageio_ffmpeg", "sounddevice", "_sounddevice_data", "pyatv", "zeroconf"):
+for pkg in ("imageio_ffmpeg", "sounddevice", "_sounddevice_data", "pyatv", "zeroconf",
+            "webview", "clr_loader", "pythonnet"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

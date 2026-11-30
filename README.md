@@ -212,9 +212,10 @@ Releases page; the iPhone app is built with Xcode. See `mobile/README.md`.
 Download **TonearmSetup.exe** from the repo's Releases page ("Tonearm for
 Windows") and run it. Nothing else is needed: no Python, no command prompt.
 
-- Tonearm lives in the tray (by the clock). Click it to open Tonearm in your
-  browser; right-click for **Start with Windows**, **Show logs**, **Restart**
-  and **Quit**.
+- Tonearm opens in its own window (no browser needed) and keeps running in
+  the tray (by the clock) when you close it. Click the tray icon to bring the
+  window back; right-click for **Open in browser**, **Start with Windows**,
+  **Show logs**, **Restart** and **Quit**.
 - The server and this PC's player both run in the background, and restart by
   themselves if either stops.
 - It installs for your Windows user only (no administrator prompt). Your

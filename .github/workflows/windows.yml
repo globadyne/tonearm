@@ -22,7 +22,7 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -r agent/requirements.txt pystray pyinstaller
+          pip install -r requirements.txt -r agent/requirements.txt pystray pywebview pyinstaller
       - name: Build Tonearm.exe
         working-directory: windows
         run: pyinstaller --noconfirm tonearm.spec
@@ -45,6 +45,8 @@ jobs:
           $q = Start-Process windows\dist\Tonearm\Tonearm.exe -ArgumentList "--player","--list" -PassThru -Wait
           Get-Content "$env:LOCALAPPDATA\Tonearm\logs\player.log"
           if ($q.ExitCode -ne 0) { throw "player failed" }
+          $w = Start-Process windows\dist\Tonearm\Tonearm.exe -ArgumentList "--check-window" -PassThru -Wait
+          if ($w.ExitCode -ne 0) { throw "window (WebView2) support missing from the package" }
       - name: Build installer
         shell: pwsh
         run: |
@@ -63,6 +65,6 @@ jobs:
           body: |
             Built from ${{ github.sha }} on ${{ github.ref_name }}.
             Download TonearmSetup.exe and run it. No Python or command prompt needed:
-            Tonearm runs from the tray icon and opens in your browser.
+            Tonearm opens in its own window and keeps running from the tray icon.
           prerelease: true
           files: out/TonearmSetup.exe
