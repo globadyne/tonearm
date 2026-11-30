@@ -207,6 +207,48 @@ Tonearm has an app for iPhone and Android (`mobile/`). It finds the server on
 your Wi-Fi by itself. Android builds are published automatically on the repo's
 Releases page; the iPhone app is built with Xcode. See `mobile/README.md`.
 
+## Running the server on Unraid
+
+The server is published as a Docker image, `ghcr.io/globadyne/tonearm:latest`
+(amd64 and arm64). Two ways to run it on Unraid:
+
+- **Compose Manager plugin:** Apps → install "Compose Manager"; Docker tab →
+  Compose → Add New Stack → paste [`unraid/docker-compose.yml`](unraid/docker-compose.yml),
+  set your music share paths, Compose Up.
+- **Docker template:** copy [`unraid/tonearm.xml`](unraid/tonearm.xml) to
+  `/boot/config/plugins/dockerMan/templates-user/my-tonearm.xml`, then Docker →
+  Add Container → Template: tonearm.
+
+Either way: host networking (needed for the Eversolo, Apple TVs and player
+discovery), appdata at `/mnt/user/appdata/tonearm`, music mounted read-only,
+running as nobody:users (99:100). Open `http://YOUR-UNRAID-IP:8686`.
+
+While this repository is private, its image is private too. Either make the
+package public (GitHub → your profile → Packages → tonearm → Package settings →
+Change visibility), or sign Unraid in once from its terminal:
+`docker login ghcr.io -u globadyne` with a personal access token that has
+`read:packages`.
+
+## The desktop apps: Windows and Mac
+
+Both run this computer's player (for its DAC) and the Tonearm window. The
+library server runs wherever you choose:
+
+- **Another computer** (Unraid, a NAS, Linux): on first start the app finds a
+  Tonearm server on the network and uses it, so this computer never hosts a
+  library of its own. If none answers, it asks.
+- **This computer:** pick "This computer" when asked, or later in the menu.
+
+Change it any time: tray / menu-bar icon → **Library server** → pick a server,
+or **Choose or enter a server…** to type an address (for a server on another
+subnet).
+
+**Mac:** download **Tonearm.dmg** from Releases ("Tonearm for Mac"), drag it to
+Applications, and the first time right-click it → Open (it isn't notarised yet).
+It lives in the menu bar; your DAC plays bit-perfect through Core Audio (the
+app sets the DAC to each track's sample rate and refuses any conversion). DSD
+goes as DoP; native DSD and upsampling to DSD are for the Windows ASIO player.
+
 ## Installing on Windows
 
 Download **TonearmSetup.exe** from the repo's Releases page ("Tonearm for
@@ -222,7 +264,7 @@ Windows") and run it. Nothing else is needed: no Python, no command prompt.
   library data stays in `%LOCALAPPDATA%\Tonearm`, so reinstalling or updating
   keeps everything.
 
-- **Library on another computer** (a Linux box, NAS or Docker): install the
+- **Library on another computer** (Unraid, a Linux box, NAS or Docker): install the
   same app on the PC. On first start it finds the Tonearm server on your
   network and uses it, so the PC only runs its player (for its DAC) and the
   window, which controls every zone in the house. Switch between that server

@@ -1,4 +1,5 @@
-"""Tonearm for Windows: one program with a tray icon, no console windows.
+"""Tonearm for Windows and macOS: one program with a tray / menu-bar icon and
+no console windows.
 
 Tonearm.exe            the tray app. Starts this PC's player (and the library
                        server, unless another computer on the network runs it),
@@ -8,8 +9,11 @@ Tonearm.exe --window   the Tonearm window: the app in its own desktop window
                        (Microsoft Edge WebView2, built into Windows 10 and 11)
 Tonearm.exe --server   the library server (what `python -m server.main` runs)
 Tonearm.exe --player   the player for this PC's DAC (agent/tonearm_agent.py)
+Tonearm.exe --choose-server   the window for picking which library server to use
 
-Logs: %LOCALAPPDATA%\\Tonearm\\logs. Library data: %LOCALAPPDATA%\\Tonearm.
+On a Mac the same modes run inside Tonearm.app.
+Logs: %LOCALAPPDATA%\\Tonearm\\logs (Windows), ~/Library/Logs/Tonearm (Mac).
+Library data: %LOCALAPPDATA%\\Tonearm, ~/Library/Application Support/Tonearm.
 """
 from __future__ import annotations
 
@@ -27,12 +31,18 @@ from pathlib import Path
 APP = "Tonearm"
 FROZEN = getattr(sys, "frozen", False)
 HERE = Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parent.parent   # type: ignore[attr-defined]
-DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP
-LOGS = DATA / "logs"
+MAC = sys.platform == "darwin"
+if MAC:
+    DATA = Path.home() / "Library" / "Application Support" / APP
+    LOGS = Path.home() / "Library" / "Logs" / APP
+else:
+    DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP
+    LOGS = DATA / "logs"
 PORT = int(os.environ.get("TONEARM_PORT", "8686"))
 URL = f"http://localhost:{PORT}"
 NO_WINDOW = 0x08000000   # CREATE_NO_WINDOW
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+LAUNCH_AGENT = Path.home() / "Library" / "LaunchAgents" / "com.globadyne.tonearm.plist"
 CFG = DATA / "app.json"
 DISCOVERY_PORT = 8687
 
@@ -150,10 +160,101 @@ def run_window():
     _log_to("window")
     import webview
     DATA.mkdir(parents=True, exist_ok=True)
+    _mac_dock_icon()
     win = webview.create_window("Tonearm", server_url(), width=1320, height=860, min_size=(900, 600),
                                 background_color="#1c1713", text_select=True)
     # a persistent profile keeps your theme and zone choice between launches
     webview.start(private_mode=False, storage_path=str(DATA / "window"))
+
+
+def _mac_dock_icon():
+    """The menu-bar app has no Dock icon (LSUIElement); its windows should."""
+    if MAC:
+        try:
+            from AppKit import NSApplication
+            NSApplication.sharedApplication().setActivationPolicy_(0)   # Regular
+        except Exception:
+            pass
+
+
+CHOOSER_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
+:root{color-scheme:dark} body{margin:0;background:#1c1713;color:#ede4d6;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;padding:26px}
+h1{font-size:24px;margin:0 0 6px} p{color:#a8998a;margin:0 0 16px}
+.opt{display:flex;gap:12px;align-items:center;padding:12px 14px;border:1px solid #463a30;border-radius:14px;margin-bottom:8px;cursor:pointer;background:#2a231d}
+.opt:hover{background:#352c25} .opt input{accent-color:#f0b54a}
+.opt b{display:block} .opt small{color:#a8998a}
+.row{display:flex;gap:8px;margin-top:4px} input[type=text]{flex:1;background:#2a231d;border:1px solid #463a30;border-radius:999px;color:#ede4d6;padding:9px 14px;font:inherit}
+button{border-radius:999px;padding:9px 18px;font:inherit;border:1px solid #463a30;background:#2a231d;color:#ede4d6;cursor:pointer}
+button.primary{background:#f0b54a;border-color:#f0b54a;color:#1c1713;font-weight:600}
+.foot{display:flex;justify-content:flex-end;gap:8px;margin-top:18px} #msg{color:#d4877e;min-height:20px;font-size:14px}
+</style></head><body>
+<h1>Library server</h1>
+<p>Tonearm plays through this computer either way. Choose where your library lives.</p>
+<div id="list"></div>
+<label class="opt"><input type="radio" name="s" value="manual"><span style="flex:1"><b>Another address</b>
+<div class="row"><input type="text" id="addr" placeholder="192.168.1.20 or nas.local:8686"></div></span></label>
+<div id="msg"></div>
+<div class="foot"><button onclick="pywebview.api.cancel()">Cancel</button><button class="primary" onclick="save()">Use this server</button></div>
+<script>
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+async function load(){
+  const st = await pywebview.api.state();
+  const opts = [{url:'local', name:'This computer', sub:'Tonearm hosts the library here'}].concat(
+    st.found.map(f=>({url:f.url, name:f.name, sub:f.url.replace('http://','')})));
+  if (st.current!=='local' && !st.found.some(f=>f.url===st.current)) opts.push({url:st.current, name:'Current server', sub:st.current.replace('http://','')});
+  document.getElementById('list').innerHTML = opts.map(o=>`<label class="opt"><input type="radio" name="s" value="${esc(o.url)}" ${o.url===st.current?'checked':''}><span><b>${esc(o.name)}</b><small>${esc(o.sub)}</small></span></label>`).join('')
+    + (st.found.length ? '' : '<p style="margin:4px 2px 12px">No other Tonearm server answered on this network. Enter its address below if it\'s on another subnet.</p>');
+}
+async function save(){
+  const sel = document.querySelector('input[name=s]:checked'); if(!sel) return;
+  let v = sel.value; if (v==='manual') v = document.getElementById('addr').value.trim();
+  document.getElementById('msg').textContent = 'Checking…';
+  const r = await pywebview.api.choose(v);
+  document.getElementById('msg').textContent = r || '';
+}
+document.getElementById('addr').addEventListener('focus',()=>document.querySelector('input[value=manual]').checked=true);
+window.addEventListener('pywebviewready', load);
+</script></body></html>"""
+
+
+def run_chooser():
+    """A small window for picking the library server (this computer or another)."""
+    _log_to("window")
+    import webview
+    _mac_dock_icon()
+
+    class Api:
+        def __init__(self):
+            self.win = None
+
+        def state(self):
+            return {"current": load_cfg().get("server", "local"), "found": find_servers(2.0)}
+
+        def choose(self, value):
+            if value != "local":
+                v = value if value.startswith("http") else "http://" + value
+                if not v.split("://", 1)[1].split("/")[0].count(":"):
+                    v += ":8686"
+                try:
+                    with urllib.request.urlopen(v.rstrip("/") + "/api/info", timeout=3) as r:
+                        if not json.load(r).get("tonearm"):
+                            raise ValueError
+                except Exception:
+                    return f"No Tonearm server answered at {v}."
+                value = v.rstrip("/")
+            cfg = load_cfg()
+            cfg["server"] = value
+            save_cfg(cfg)
+            self.win.destroy()
+            return ""
+
+        def cancel(self):
+            self.win.destroy()
+
+    api = Api()
+    api.win = webview.create_window("Tonearm: Library server", html=CHOOSER_HTML, js_api=api,
+                                    width=520, height=560, resizable=False, background_color="#1c1713")
+    webview.start()
 
 
 def focus_window() -> bool:
@@ -246,6 +347,8 @@ class Tray:
     # --- start with Windows (per user, no admin) ---
     @staticmethod
     def autostart_on() -> bool:
+        if MAC:
+            return LAUNCH_AGENT.exists()
         try:
             import winreg
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
@@ -256,6 +359,20 @@ class Tray:
 
     @staticmethod
     def set_autostart(on: bool):
+        if MAC:
+            if on:
+                exe = sys.executable if FROZEN else f"{sys.executable}"
+                args = [exe, "--background"] if FROZEN else [exe, str(Path(__file__).resolve()), "--background"]
+                LAUNCH_AGENT.parent.mkdir(parents=True, exist_ok=True)
+                LAUNCH_AGENT.write_text(
+                    '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                    '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>'
+                    '<key>Label</key><string>com.globadyne.tonearm</string><key>ProgramArguments</key><array>'
+                    + "".join(f"<string>{a}</string>" for a in args) +
+                    '</array><key>RunAtLoad</key><true/></dict></plist>\n')
+            else:
+                LAUNCH_AGENT.unlink(missing_ok=True)
+            return
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
             if on:
@@ -310,6 +427,20 @@ class Tray:
                     open_app()
             return go
 
+        def choose_server(icon=None, item=None):
+            before = self.cfg.get("server", "local")
+            p = subprocess.Popen(self._cmd("--choose-server"), cwd=str(HERE),
+                                 creationflags=NO_WINDOW if os.name == "nt" else 0)
+
+            def wait():
+                p.wait()
+                self.cfg = load_cfg()
+                if self.cfg.get("server", "local") != before:
+                    target = self.cfg["server"]
+                    self.cfg["server"] = before          # let use_server do the switch
+                    use_server(target)(icon, item)
+            threading.Thread(target=wait, daemon=True).start()
+
         def server_items():
             cur = self.cfg.get("server", "local")
             items = [pystray.MenuItem("This PC", use_server("local"), checked=lambda i: self.local, radio=True)]
@@ -319,13 +450,19 @@ class Tray:
             for o in others:
                 items.append(pystray.MenuItem(f"{o['name']} ({o['url'].split('://', 1)[1]})", use_server(o["url"]),
                                               checked=lambda i, u=o["url"]: self.cfg.get("server") == u, radio=True))
+            items.append(pystray.Menu.SEPARATOR)
+            items.append(pystray.MenuItem("Choose or enter a server…", choose_server))
             return items
 
         def toggle_autostart(icon, item):
             self.set_autostart(not self.autostart_on())
 
         def logs(icon, item):
-            os.startfile(LOGS) if os.name == "nt" else webbrowser.open(LOGS.as_uri())
+            LOGS.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(LOGS)
+            else:
+                subprocess.Popen(["open", str(LOGS)])
 
         def restart(icon, item):
             self.stop_all(keep_window=True)
@@ -343,7 +480,7 @@ class Tray:
             pystray.MenuItem("Open in browser", open_browser),
             pystray.MenuItem("Library server", pystray.Menu(server_items)),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Start with Windows", toggle_autostart, checked=lambda item: self.autostart_on()),
+            pystray.MenuItem("Open at login" if MAC else "Start with Windows", toggle_autostart, checked=lambda item: self.autostart_on()),
             pystray.MenuItem("Show logs", logs),
             pystray.MenuItem("Restart", restart),
             pystray.Menu.SEPARATOR,
@@ -364,14 +501,22 @@ class Tray:
         def boot(icon):
             icon.visible = True
             if "server" not in self.cfg:
-                # first run: if a Tonearm server already runs on the network
-                # (a NAS or Linux box), use it; otherwise this PC hosts the library
+                # First run. A Tonearm server already on the network (a NAS, Unraid
+                # or Linux box) is used automatically; this computer then only plays.
+                # If none answers, ask rather than quietly hosting a second library.
                 self.others = find_servers(2.0)
-                self.cfg["server"] = self.others[0]["url"] if self.others else "local"
-                save_cfg(self.cfg)
                 if self.others:
+                    self.cfg["server"] = self.others[0]["url"]
+                    save_cfg(self.cfg)
                     self.notify(f"Using the Tonearm library on {self.others[0]['name']}. "
-                                "Change it under Library server in the tray menu.")
+                                "Change it under Library server in the menu.")
+                else:
+                    subprocess.run(self._cmd("--choose-server"), cwd=str(HERE),
+                                   creationflags=NO_WINDOW if os.name == "nt" else 0)
+                    self.cfg = load_cfg()
+                    if "server" not in self.cfg:
+                        self.cfg["server"] = "local"
+                        save_cfg(self.cfg)
             for w in self.wanted():
                 self.start(w)
             threading.Thread(target=self.watchdog, daemon=True).start()
@@ -392,11 +537,14 @@ def already_running() -> bool:
         import ctypes
         _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\TonearmTray")
         return ctypes.windll.kernel32.GetLastError() == 183      # ERROR_ALREADY_EXISTS
+    import fcntl
+    DATA.mkdir(parents=True, exist_ok=True)
+    _mutex = open(DATA / ".tray.lock", "w")
     try:
-        with urllib.request.urlopen(URL + "/api/info", timeout=1.5) as r:
-            return bool(json.load(r).get("tonearm"))
-    except Exception:
+        fcntl.flock(_mutex, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return False
+    except OSError:
+        return True
 
 
 def main():
@@ -407,9 +555,14 @@ def main():
         return run_player(args[1:])
     if args[:1] == ["--window"]:
         return run_window()
+    if args[:1] == ["--choose-server"]:
+        return run_chooser()
     if args[:1] == ["--check-window"]:
         import webview                      # packaging check used by the build
-        from webview.platforms import edgechromium   # noqa: F401
+        if os.name == "nt":
+            from webview.platforms import edgechromium   # noqa: F401
+        else:
+            from webview.platforms import cocoa          # noqa: F401
         return
     if already_running():
         # a second double-click just brings up the window

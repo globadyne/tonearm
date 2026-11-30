@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<!-- Unraid Docker template for Tonearm.
+     Docker tab → Add Container → Template: paste this file's raw URL, or copy it to
+     /boot/config/plugins/dockerMan/templates-user/my-tonearm.xml and pick "tonearm". -->
+<Container version="2">
+  <Name>tonearm</Name>
+  <Repository>ghcr.io/globadyne/tonearm:latest</Repository>
+  <Registry>https://github.com/globadyne/tonearm/pkgs/container/tonearm</Registry>
+  <Network>host</Network>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/globadyne/tonearm</Support>
+  <Project>https://github.com/globadyne/tonearm</Project>
+  <Overview>Tonearm: a music server for collectors. Bit-perfect and gapless playback with native DSD to DLNA renderers (Eversolo), AirPlay (Apple TV), Windows/Mac players and phones; a Versions view for comparing masterings, transfers and pressings; provenance and lineage tracking; and a built-in PCM-to-DSD upsampler.</Overview>
+  <Category>MediaServer:Music</Category>
+  <WebUI>http://[IP]:[PORT:8686]/</WebUI>
+  <ExtraParams>--user 99:100 --restart unless-stopped</ExtraParams>
+  <Config Name="Web UI port" Target="TONEARM_PORT" Default="8686" Mode="" Description="Port for the web app, phone apps and players (host networking)." Type="Variable" Display="always" Required="true" Mask="false">8686</Config>
+  <Config Name="Music" Target="/music" Default="/mnt/user/Music" Mode="ro" Description="Your music share. Read-only: Tonearm never writes to it." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/Music</Config>
+  <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/tonearm" Mode="rw" Description="Database, artwork cache and settings. Keep it on the cache pool (SSD)." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/tonearm</Config>
+  <Config Name="Music folders inside the container" Target="TONEARM_MUSIC" Default="/music" Mode="" Description="Several folders: add more Path mappings (e.g. /music2) and list them here separated by ':'" Type="Variable" Display="advanced" Required="true" Mask="false">/music</Config>
+  <Config Name="Data folder inside the container" Target="TONEARM_DATA" Default="/data" Mode="" Description="" Type="Variable" Display="advanced-hide" Required="true" Mask="false">/data</Config>
+  <Config Name="Rescan interval (seconds)" Target="TONEARM_RESCAN" Default="3600" Mode="" Description="How often to look for new albums. 0 = only when you press Rescan." Type="Variable" Display="advanced" Required="false" Mask="false">3600</Config>
+  <Config Name="Scan workers" Target="TONEARM_SCAN_WORKERS" Default="8" Mode="" Description="Files read in parallel while scanning." Type="Variable" Display="advanced" Required="false" Mask="false">8</Config>
+  <Config Name="Analysis workers" Target="TONEARM_ANALYSIS_WORKERS" Default="4" Mode="" Description="Tracks analysed in parallel (waveforms, dynamic range, tuning)." Type="Variable" Display="advanced" Required="false" Mask="false">4</Config>
+  <Config Name="Database cache (MB)" Target="TONEARM_DB_CACHE_MB" Default="512" Mode="" Description="" Type="Variable" Display="advanced" Required="false" Mask="false">512</Config>
+  <Config Name="RAM read-ahead cache (MB)" Target="TONEARM_RAM_CACHE_MB" Default="2048" Mode="" Description="Upcoming tracks are read into RAM so spun-down disks never cause a gap." Type="Variable" Display="advanced" Required="false" Mask="false">2048</Config>
+  <Config Name="Server address" Target="TONEARM_HOST" Default="" Mode="" Description="IP players and renderers use to reach Unraid. Leave empty to detect; set it if Unraid has several interfaces." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="Time zone" Target="TZ" Default="America/Halifax" Mode="" Description="" Type="Variable" Display="advanced" Required="false" Mask="false">America/Halifax</Config>
+</Container>

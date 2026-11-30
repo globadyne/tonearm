@@ -200,6 +200,9 @@ class SoundDeviceOutput(Output):
         api = self.sd.query_hostapis(info["hostapi"])["name"]
         if "WASAPI" in api:
             return self.sd.WasapiSettings(exclusive=True)
+        if "Core Audio" in api:
+            # set the DAC to the track's own rate and refuse any conversion: bit-perfect on a Mac
+            return self.sd.CoreAudioSettings(change_device_parameters=True, fail_if_conversion_required=True)
         return None   # ASIO is exclusive by design; PortAudio pads 16/24-bit into the driver's 32-bit format losslessly
 
     def supported_rates(self) -> list[int] | None:

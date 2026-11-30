@@ -1,0 +1,50 @@
+# Tonearm on Unraid, with the Docker Compose Manager plugin
+# (Apps → search "Compose Manager" → install; then Docker tab → Compose → Add New Stack).
+#
+# Edit the music paths below to your shares, then Compose Up.
+# Open http://YOUR-UNRAID-IP:8686 when it's running.
+
+services:
+  tonearm:
+    image: ghcr.io/globadyne/tonearm:latest
+    container_name: tonearm
+    restart: unless-stopped
+
+    # Host networking is required: DLNA (the Eversolo), AirPlay (Apple TVs),
+    # Bonjour and the player discovery all use multicast/broadcast, which
+    # doesn't cross Docker's bridge network.
+    network_mode: host
+
+    # Unraid's usual nobody:users, so files in appdata belong to the share user
+    user: "99:100"
+
+    environment:
+      TZ: America/Halifax
+      TONEARM_PORT: "8686"
+      # Several music folders: separate the paths inside the container with ":"
+      TONEARM_MUSIC: /music
+      TONEARM_DATA: /data
+      # Rescan every hour for new albums (seconds; 0 = only when you press Rescan)
+      TONEARM_RESCAN: "3600"
+      # Tuning for a big library on spinning disks with the database on SSD
+      TONEARM_SCAN_WORKERS: "8"
+      TONEARM_ANALYSIS_WORKERS: "4"
+      TONEARM_DB_CACHE_MB: "512"
+      TONEARM_RAM_CACHE_MB: "2048"
+      # Address players and renderers use to reach this server; empty = detect.
+      # Set it if Unraid has several interfaces (e.g. br0 and a VPN).
+      TONEARM_HOST: ""
+      # A renderer discovery can't see (comma-separated description URLs):
+      # TONEARM_RENDERERS: "http://192.168.1.50:49152/description.xml"
+
+    volumes:
+      # Database, artwork cache, settings: keep on the cache pool (SSD)
+      - /mnt/user/appdata/tonearm:/data
+      # Your music, read-only: Tonearm never writes to it
+      - /mnt/user/Music:/music:ro
+      # More shares? Mount each and list them in TONEARM_MUSIC, e.g.
+      #   - /mnt/user/HiRes:/music2:ro      and   TONEARM_MUSIC: /music:/music2
+
+    labels:
+      net.unraid.docker.webui: "http://[IP]:[PORT:8686]/"
+      net.unraid.docker.managed: "composeman"
