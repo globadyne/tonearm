@@ -1,8 +1,9 @@
 """Tonearm for Windows: one program with a tray icon, no console windows.
 
-Tonearm.exe            the tray app. Starts the server and this PC's player in
-                       the background, opens the Tonearm window, and offers
-                       Open / Open in browser / Start with Windows / Logs / Restart / Quit.
+Tonearm.exe            the tray app. Starts this PC's player (and the library
+                       server, unless another computer on the network runs it),
+                       opens the Tonearm window, and offers Open / Library server /
+                       Open in browser / Start with Windows / Logs / Restart / Quit.
 Tonearm.exe --window   the Tonearm window: the app in its own desktop window
                        (Microsoft Edge WebView2, built into Windows 10 and 11)
 Tonearm.exe --server   the library server (what `python -m server.main` runs)
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -31,6 +33,72 @@ PORT = int(os.environ.get("TONEARM_PORT", "8686"))
 URL = f"http://localhost:{PORT}"
 NO_WINDOW = 0x08000000   # CREATE_NO_WINDOW
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+CFG = DATA / "app.json"
+DISCOVERY_PORT = 8687
+
+
+# ---------------- which library server ----------------
+def load_cfg() -> dict:
+    try:
+        return json.loads(CFG.read_text())
+    except Exception:
+        return {}
+
+
+def save_cfg(cfg: dict):
+    DATA.mkdir(parents=True, exist_ok=True)
+    CFG.write_text(json.dumps(cfg, indent=1))
+
+
+def server_url(cfg: dict | None = None) -> str:
+    """'local' (this PC runs the library) or another computer's address."""
+    s = (cfg if cfg is not None else load_cfg()).get("server", "local")
+    return URL if s == "local" else s
+
+
+def _my_addresses() -> set[str]:
+    ips = {"127.0.0.1"}
+    try:
+        ips |= set(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ips.add(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    return ips
+
+
+def find_servers(timeout: float = 1.5) -> list[dict]:
+    """Tonearm servers on other computers on the network (a NAS, a Linux box…)."""
+    mine = _my_addresses()
+    found: dict[str, dict] = {}
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.settimeout(0.3)
+    try:
+        s.sendto(b"TONEARM?", ("255.255.255.255", DISCOVERY_PORT))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                data, addr = s.recvfrom(2048)
+            except socket.timeout:
+                continue
+            try:
+                info = json.loads(data)
+            except ValueError:
+                continue
+            if info.get("tonearm") and addr[0] not in mine:
+                url = f"http://{addr[0]}:{info.get('port', 8686)}"
+                found[url] = {"name": info.get("name") or addr[0], "url": url}
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return list(found.values())
 
 
 def _log_to(name: str):
@@ -67,7 +135,13 @@ def run_player(extra: list[str]):
     _hide_child_consoles()
     sys.path.insert(0, str(HERE / "agent"))
     import tonearm_agent
-    sys.argv = ["tonearm_agent", "--server", f"127.0.0.1:{PORT}", "--follow-server", *extra]
+    url = server_url()
+    if url == URL:
+        # the server on this PC: quit together with it
+        sys.argv = ["tonearm_agent", "--server", f"127.0.0.1:{PORT}", "--follow-server", *extra]
+    else:
+        # a server on another computer: keep reconnecting if it restarts
+        sys.argv = ["tonearm_agent", "--server", url.split("://", 1)[1], *extra]
     tonearm_agent.main()
 
 
@@ -76,7 +150,7 @@ def run_window():
     _log_to("window")
     import webview
     DATA.mkdir(parents=True, exist_ok=True)
-    win = webview.create_window("Tonearm", URL, width=1320, height=860, min_size=(900, 600),
+    win = webview.create_window("Tonearm", server_url(), width=1320, height=860, min_size=(900, 600),
                                 background_color="#1c1713", text_select=True)
     # a persistent profile keeps your theme and zone choice between launches
     webview.start(private_mode=False, storage_path=str(DATA / "window"))
@@ -102,6 +176,15 @@ class Tray:
         self.procs: dict[str, subprocess.Popen] = {}
         self.quitting = False
         self.icon = None
+        self.cfg = load_cfg()
+        self.others: list[dict] = []          # servers seen on other computers
+
+    @property
+    def local(self) -> bool:
+        return self.cfg.get("server", "local") == "local"
+
+    def wanted(self) -> list[str]:
+        return ["server", "player"] if self.local else ["player"]
 
     def _cmd(self, mode: str) -> list[str]:
         if FROZEN:
@@ -130,7 +213,7 @@ class Tray:
         """Keep both running; restart either if it stops unexpectedly."""
         fails: dict[str, list[float]] = {}
         while not self.quitting:
-            for which in ("server", "player"):
+            for which in self.wanted():
                 p = self.procs.get(which)
                 if p and p.poll() is not None and not self.quitting:
                     now = time.time()
@@ -147,7 +230,7 @@ class Tray:
         t0 = time.time()
         while time.time() - t0 < timeout:
             try:
-                with urllib.request.urlopen(URL + "/api/info", timeout=2) as r:
+                with urllib.request.urlopen(server_url(self.cfg) + "/api/info", timeout=2) as r:
                     if json.load(r).get("tonearm"):
                         return True
             except Exception:
@@ -206,11 +289,37 @@ class Tray:
             def check(p=self.procs["window"]):
                 time.sleep(4)
                 if p.poll() not in (None, 0):
-                    webbrowser.open(URL)
+                    webbrowser.open(server_url(self.cfg))
             threading.Thread(target=check, daemon=True).start()
 
         def open_browser(icon=None, item=None):
-            webbrowser.open(URL)
+            webbrowser.open(server_url(self.cfg))
+
+        def use_server(target: str):
+            def go(icon, item):
+                if self.cfg.get("server", "local") == target:
+                    return
+                self.cfg["server"] = target
+                save_cfg(self.cfg)
+                self.stop_all()                       # window included: it shows the other library
+                for w in self.wanted():
+                    self.start(w)
+                name = "this PC" if target == "local" else next((o["name"] for o in self.others if o["url"] == target), target)
+                self.notify(f"Using the library on {name}")
+                if self.ready(30):
+                    open_app()
+            return go
+
+        def server_items():
+            cur = self.cfg.get("server", "local")
+            items = [pystray.MenuItem("This PC", use_server("local"), checked=lambda i: self.local, radio=True)]
+            others = list(self.others)
+            if not self.local and not any(o["url"] == cur for o in others):
+                others.append({"name": cur.split("://", 1)[1], "url": cur})
+            for o in others:
+                items.append(pystray.MenuItem(f"{o['name']} ({o['url'].split('://', 1)[1]})", use_server(o["url"]),
+                                              checked=lambda i, u=o["url"]: self.cfg.get("server") == u, radio=True))
+            return items
 
         def toggle_autostart(icon, item):
             self.set_autostart(not self.autostart_on())
@@ -220,8 +329,8 @@ class Tray:
 
         def restart(icon, item):
             self.stop_all(keep_window=True)
-            self.start("server")
-            self.start("player")
+            for w in self.wanted():
+                self.start(w)
             self.notify("Tonearm restarted")
 
         def quit_(icon, item):
@@ -232,6 +341,7 @@ class Tray:
         menu = pystray.Menu(
             pystray.MenuItem("Open Tonearm", open_app, default=True),
             pystray.MenuItem("Open in browser", open_browser),
+            pystray.MenuItem("Library server", pystray.Menu(server_items)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Start with Windows", toggle_autostart, checked=lambda item: self.autostart_on()),
             pystray.MenuItem("Show logs", logs),
@@ -241,18 +351,47 @@ class Tray:
         )
         self.icon = pystray.Icon(APP, img, APP, menu)
 
+        def scout():
+            # keep the list of other servers fresh for the menu
+            while not self.quitting:
+                self.others = find_servers()
+                try:
+                    self.icon.update_menu()
+                except Exception:
+                    pass
+                time.sleep(60)
+
         def boot(icon):
             icon.visible = True
-            self.start("server")
-            self.start("player")
+            if "server" not in self.cfg:
+                # first run: if a Tonearm server already runs on the network
+                # (a NAS or Linux box), use it; otherwise this PC hosts the library
+                self.others = find_servers(2.0)
+                self.cfg["server"] = self.others[0]["url"] if self.others else "local"
+                save_cfg(self.cfg)
+                if self.others:
+                    self.notify(f"Using the Tonearm library on {self.others[0]['name']}. "
+                                "Change it under Library server in the tray menu.")
+            for w in self.wanted():
+                self.start(w)
             threading.Thread(target=self.watchdog, daemon=True).start()
+            threading.Thread(target=scout, daemon=True).start()
             if self.ready() and open_browser:
                 open_app()
 
         self.icon.run(setup=boot)
 
 
+_mutex = None
+
+
 def already_running() -> bool:
+    """One tray app per Windows user (a named mutex; works whichever server is used)."""
+    global _mutex
+    if os.name == "nt":
+        import ctypes
+        _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\TonearmTray")
+        return ctypes.windll.kernel32.GetLastError() == 183      # ERROR_ALREADY_EXISTS
     try:
         with urllib.request.urlopen(URL + "/api/info", timeout=1.5) as r:
             return bool(json.load(r).get("tonearm"))

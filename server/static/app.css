@@ -519,3 +519,30 @@ body.on-now .main { padding-bottom: 88px; }
 .shelf-row > * { scroll-snap-align: start; min-width: 0; }
 @media (min-width: 900px) { .shelf-row { grid-auto-columns: 160px; } }
 h2.all-albums { margin-top: 18px; }
+
+/* zones overview */
+.nav-badge { margin-left: auto; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--amber); color: var(--on-accent, #1c1713); font-size: 11px; font-weight: 600; display: inline-grid; place-items: center; }
+.zone-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); }
+.zone-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-m); padding: 14px; display: grid; gap: 12px; min-width: 0; }
+.zone-card.current { border-color: var(--amber-dim); }
+.zone-card.offline { opacity: .6; }
+.zone-card header { display: flex; gap: 10px; align-items: center; }
+.zone-card header .icon { color: var(--amber); flex: none; }
+.zone-card header .grow { min-width: 0; }
+.zone-card header small { display: block; color: var(--faint); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.zc-body { display: flex; gap: 12px; min-width: 0; }
+.zc-art { display: block; width: 84px; height: 84px; flex: none; border-radius: var(--radius-s); background: var(--surface-2); }
+.zc-art img { width: 84px; height: 84px; border-radius: var(--radius-s); object-fit: cover; display: block; background: var(--surface-2); }
+.zc-text { min-width: 0; flex: 1; display: grid; gap: 2px; align-content: start; }
+.zc-text > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zc-title { font-weight: 600; }
+.zc-bar { height: 3px; background: var(--wave-bg, var(--line)); border-radius: 2px; margin-top: 6px; overflow: hidden; }
+.zc-bar span { display: block; height: 100%; background: var(--amber); transition: width .5s linear; }
+.zc-idle { margin: 0; }
+.zone-card footer { display: flex; align-items: center; gap: 6px; }
+.zone-card .icon-btn { background: none; border: 0; color: var(--text); padding: 6px; border-radius: 50%; display: grid; place-items: center; }
+.zone-card .icon-btn:hover { color: var(--amber); }
+.zone-card .icon-btn.play { background: var(--amber); color: var(--on-accent, #1c1713); width: 36px; height: 36px; }
+.zc-vol { flex: 1; display: flex; padding: 0 6px; min-width: 0; }
+.zc-vol input { width: 100%; accent-color: var(--amber); }
+.zone .zone-np { max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

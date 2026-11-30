@@ -69,10 +69,12 @@ function openZones(reason) {
       <button class="zone" role="radio" aria-checked="${z.id === S.zoneId}" data-zone="${esc(z.id)}">
         <svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg>
         <span>${esc(z.name)}<small>${zoneSubtitle(z)}</small></span>
-        <span class="faint">${z.state === "playing" ? "Playing" : ""}</span>
+        <span class="faint small zone-np">${z.now_playing && z.state !== "stopped" ? `${z.state === "playing" ? "▶" : "❚❚"} ${esc(z.now_playing.title)}` : ""}</span>
       </button>`).join("")
     : `<div class="empty" style="padding:12px 0"><p>Zones appear here automatically: DLNA renderers like the Eversolo and Apple TVs are found on your network, and Windows PCs show up once Tonearm Agent is running on them.</p></div>`}
-    <div id="zone-extra"></div>`;
+    <div id="zone-extra"></div>
+    <p style="margin:14px 0 0"><a href="#/zones" class="link-btn" id="all-zones">See what's playing everywhere</a></p>`;
+  $("#all-zones").onclick = () => closeZones();
   const z = zone();
   if (z && z.kind === "agent" && z.details?.devices?.length) {
     $("#zone-extra").innerHTML = `<label class="field" style="margin-top:12px">Output device on ${esc(z.name)}
@@ -124,6 +126,10 @@ async function play(body) {
 async function control(action, value) {
   if (!zone()) return;
   try { await api(`/api/zones/${encodeURIComponent(S.zoneId)}/control`, { method: "POST", body: { action, value } }); }
+  catch (e) { toast(e.message); }
+}
+async function zoneControl(id, action, value) {
+  try { await api(`/api/zones/${encodeURIComponent(id)}/control`, { method: "POST", body: { action, value } }); }
   catch (e) { toast(e.message); }
 }
 async function queueOp(body) {
@@ -509,12 +515,16 @@ function connect() {
     const m = JSON.parse(ev.data);
     if (m.type === "zones") {
       S.zones = Object.fromEntries(m.zones.map((z) => [z.id, z]));
+      zonesBadge();
+      if (location.hash.startsWith("#/zones")) scheduleZones();
       if (!S.zoneId && m.zones.length === 1) { S.zoneId = m.zones[0].id; store.set("zone", S.zoneId); }
       renderZoneButton(); renderTransport();
       if (/^#\/(now|queue)/.test(location.hash)) refreshLive();   // page may have rendered before zones arrived
     } else if (m.type === "zone") {
       const prev = S.zones[m.zone.id];
       S.zones[m.zone.id] = m.zone;
+      zonesBadge();
+      if (location.hash.startsWith("#/zones")) scheduleZones();
       if (m.zone.id === S.zoneId) {
         renderZoneButton(); renderTransport();
         renderVolume($("#np-vol"), m.zone); renderVolume($("#sheet-vol"), m.zone);
@@ -525,6 +535,7 @@ function connect() {
     } else if (m.type === "positions") {
       for (const [id, p] of Object.entries(m.zones)) if (S.zones[id]) S.zones[id].position = p;
       renderPosition();
+      zonePositions();
     } else if (m.type === "peaks") {
       S.peaks.delete(m.track_id);
       if (zone()?.now_playing?.id === m.track_id) peaksFor(m.track_id).then(renderPosition);
@@ -539,6 +550,64 @@ function connect() {
     }
   };
   ws.onclose = () => setTimeout(connect, 2000);
+}
+
+/* ---------------- zones overview ---------------- */
+let zonesTimer = null;
+function scheduleZones() { clearTimeout(zonesTimer); zonesTimer = setTimeout(renderZones, 250); }
+function zonesBadge() {
+  const n = Object.values(S.zones).filter((z) => z.state === "playing").length;
+  const b = $("#zones-badge");
+  if (b) { b.hidden = !n; b.textContent = n; b.title = `${pl(n, "zone")} playing`; }
+}
+function zonePositions() {
+  document.querySelectorAll("[data-zpos]").forEach((el) => {
+    const z = S.zones[el.dataset.zpos];
+    const d = z?.now_playing?.duration || 0;
+    if (!z || !d) return;
+    el.style.width = `${Math.min(100, (z.position / d) * 100)}%`;
+    const tm = el.closest(".zc-body")?.querySelector(".zc-time");
+    if (tm) tm.textContent = `${time(z.position)} / ${time(d)}`;
+  });
+}
+function renderZones() {
+  if (!location.hash.startsWith("#/zones")) return;
+  setNav("zones");
+  const zs = Object.values(S.zones).sort((a, b) =>
+    (b.state === "playing") - (a.state === "playing") || (b.online - a.online) || a.name.localeCompare(b.name));
+  const card = (z) => {
+    const np = z.now_playing, playing = z.state === "playing" || z.state === "buffering";
+    const sp = z.signal_path || {};
+    const cur = z.id === S.zoneId;
+    return `<article class="zone-card ${cur ? "current" : ""} ${z.online ? "" : "offline"}" aria-label="${esc(z.name)}">
+      <header><svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg>
+        <div class="grow"><b>${esc(z.name)}</b><small>${z.online ? (cur ? "Controlled here" : esc(zoneSubtitle(z).replace(/<[^>]+>/g, ""))) : "Offline"}</small></div>
+        ${playing ? `<span class="lamp ${esc(sp.quality || "")}" title="${esc(qualityLabel(sp.quality))}"></span>` : ""}</header>
+      ${np ? `<div class="zc-body">
+          <a href="#/album/${encodeURIComponent(np.album_id)}" class="zc-art"><img src="${art(np.album_id, "s")}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"></a>
+          <div class="zc-text">
+            <div class="zc-title">${esc(np.title)}</div>
+            <div class="muted small">${esc(np.artist)} — ${esc(np.album)}</div>
+            ${z.error ? `<div class="lk-err small">${esc(z.error)}</div>` : `<div class="faint small">${playing ? (z.state === "buffering" ? "Starting…" : esc(sp.output || "")) : "Paused"}</div>`}
+            <div class="zc-bar"><span data-zpos="${esc(z.id)}" style="width:${np.duration ? Math.min(100, (z.position / np.duration) * 100) : 0}%"></span></div>
+            <div class="zc-time faint small">${time(z.position)} / ${time(np.duration)}</div>
+          </div></div>` : `<p class="faint small zc-idle">${z.online ? "Nothing playing" : "Not reachable right now"}</p>`}
+      <footer>
+        ${np ? `<button class="icon-btn" data-zc="${esc(z.id)}" data-act="previous" aria-label="Previous on ${esc(z.name)}"><svg class="icon"><use href="#i-prev"/></svg></button>
+        <button class="icon-btn play" data-zc="${esc(z.id)}" data-act="toggle" aria-label="${playing ? "Pause" : "Play"} on ${esc(z.name)}"><svg class="icon"><use href="${playing ? "#i-pause" : "#i-play"}"/></svg></button>
+        <button class="icon-btn" data-zc="${esc(z.id)}" data-act="next" aria-label="Next on ${esc(z.name)}"><svg class="icon"><use href="#i-next"/></svg></button>` : ""}
+        ${z.volume != null && z.volume >= 0 ? `<label class="zc-vol"><span class="sr">Volume on ${esc(z.name)}</span><input type="range" min="0" max="100" value="${z.volume}" data-zvol="${esc(z.id)}"></label>` : `<span class="grow"></span>`}
+        ${cur ? `<a class="btn small-btn" href="#/now">Now playing</a>` : `<button class="btn small-btn" data-zsel="${esc(z.id)}" ${z.online ? "" : "disabled"}>Control here</button>`}
+      </footer></article>`;
+  };
+  view.innerHTML = `<h1 style="margin:10px 0 4px">Zones</h1>
+    <p class="muted" style="margin:0 0 16px">Everything playing in the house. Control any zone from here, or pick one to control everywhere else.</p>
+    ${zs.length ? `<div class="zone-grid">${zs.map(card).join("")}</div>` : `<div class="empty"><p>No zones yet. DLNA renderers like the Eversolo and Apple TVs are found on your network; Windows PCs and phones appear once Tonearm runs on them.</p></div>`}`;
+  view.querySelectorAll("[data-zc]").forEach((b) => b.onclick = () => zoneControl(b.dataset.zc, b.dataset.act));
+  view.querySelectorAll("[data-zvol]").forEach((r) => r.onchange = () => zoneControl(r.dataset.zvol, "volume", +r.value));
+  view.querySelectorAll("[data-zsel]").forEach((b) => b.onclick = () => {
+    S.zoneId = b.dataset.zsel; store.set("zone", S.zoneId); renderZoneButton(); renderTransport(); renderZones();
+  });
 }
 
 function refreshLive() {
@@ -1207,6 +1276,7 @@ async function route() {
     else if (page === "versions") await renderVersionsIndex();
     else if (page === "queue") await renderQueue();
     else if (page === "now") await renderNow();
+    else if (page === "zones") await renderZones();
     else if (page === "search") await renderSearch(a);
     else if (page === "settings") await renderSettings();
     else await renderLibrary();

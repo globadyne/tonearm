@@ -222,6 +222,12 @@ Windows") and run it. Nothing else is needed: no Python, no command prompt.
   library data stays in `%LOCALAPPDATA%\Tonearm`, so reinstalling or updating
   keeps everything.
 
+- **Library on another computer** (a Linux box, NAS or Docker): install the
+  same app on the PC. On first start it finds the Tonearm server on your
+  network and uses it, so the PC only runs its player (for its DAC) and the
+  window, which controls every zone in the house. Switch between that server
+  and "This PC" under **Library server** in the tray menu.
+
 `Start Tonearm.bat` still works for running from the source code.
 
 ## Windows player (Tonearm Agent)

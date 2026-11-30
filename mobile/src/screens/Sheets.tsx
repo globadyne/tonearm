@@ -2,11 +2,11 @@
 import React from "react";
 import { Modal, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { control, disconnectLive, selectZone } from "../api";
+import { api, control, disconnectLive, selectZone } from "../api";
 import { phonePlayerEnabled, phonePlayerSupported, setPhonePlayerEnabled } from "../phonePlayer";
 import { currentZone, saveServer, saveTheme, setState, useStore, Zone } from "../store";
 import { THEMES } from "../theme";
-import { Faint, Icon, Muted, T, useTheme } from "../ui";
+import { Cover, Faint, Icon, Muted, T, useTheme } from "../ui";
 import { Volume, zoneIcon } from "./Player";
 
 function Sheet({ visible, onClose, title, children }: { visible: boolean; onClose: () => void; title: string; children: React.ReactNode }) {
@@ -38,7 +38,10 @@ function zoneSubtitle(z: Zone) {
     const d = z.details?.dsd_rates;
     parts.push("Tonearm Agent", d?.length ? `native DSD up to DSD${Math.round(Math.max(...d) / 44100)}` : "bit-perfect");
   }
-  if (z.now_playing) parts.unshift(`${z.state === "playing" ? "Playing" : "Paused"}: ${z.now_playing.title}`);
+  if (z.now_playing && z.state !== "stopped") {
+    // what's playing comes first: this list doubles as the house overview
+    return `${z.state === "playing" ? "Playing" : "Paused"}: ${z.now_playing.title} — ${z.now_playing.artist}`;
+  }
   return parts.join(", ");
 }
 
@@ -49,7 +52,7 @@ export function ZoneSheet({ visible, onClose }: { visible: boolean; onClose: () 
   const mine = useStore((s) => s.phoneZoneId);
   const list = Object.values(zones).sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
   return (
-    <Sheet visible={visible} onClose={onClose} title="Play on">
+    <Sheet visible={visible} onClose={onClose} title="Zones">
       {list.length ? list.map((z) => {
         const sel = cur?.id === z.id;
         return (
@@ -60,6 +63,16 @@ export function ZoneSheet({ visible, onClose }: { visible: boolean; onClose: () 
               <T weight="semibold">{z.name}{z.id === mine ? " (this phone)" : ""}</T>
               <T size={13} color={!z.online || z.error ? t.rose : t.faint} numberOfLines={2}>{zoneSubtitle(z)}</T>
             </View>
+            {z.now_playing && z.state !== "stopped" ? (
+              <>
+                <View style={{ width: 40 }}><Cover album={{ id: z.now_playing.album_id, has_art: 1, title: z.now_playing.album }} radius={3} /></View>
+                <Pressable hitSlop={10} accessibilityLabel={`${z.state === "playing" ? "Pause" : "Play"} on ${z.name}`}
+                  onPress={() => api(`/api/zones/${encodeURIComponent(z.id)}/control`, { body: { action: "toggle" } }).catch(() => {})}
+                  style={{ width: 34, height: 34, borderRadius: 17, backgroundColor: t.accent, alignItems: "center", justifyContent: "center" }}>
+                  <Icon name={z.state === "playing" ? "pause" : "play"} size={16} color={t.onAccent} />
+                </Pressable>
+              </>
+            ) : null}
             {sel ? <Icon name="checkmark" color={t.accent} /> : null}
           </Pressable>
         );
