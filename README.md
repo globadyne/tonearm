@@ -213,6 +213,9 @@ try ASIO first. (If a faulty ASIO driver causes trouble, set TONEARM_NO_ASIO=1.)
 - On any other PC, `Start Player.bat` sets it up and finds the server on the network.
 - It starts on Windows' default output; choose your DAC in the app (zone menu or
   Settings → Zones → Output device).
+- ASIO and exclusive mode need the DAC to themselves. Browsers hold the Windows default
+  output even when silent, so set the default playback device to something other than
+  the DAC (Sound settings → Output) and Tonearm can use it while Chrome stays open.
 - Before playing, close other apps using the DAC (exclusive mode needs it to itself)
   and check Sound settings → your DAC → Properties → Advanced → "Allow applications
   to take exclusive control" is on (the default).
