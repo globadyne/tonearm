@@ -666,7 +666,9 @@ class Library:
         st = self.scan_state
         if st["running"]:
             return st
-        st.update(running=True, scanned=0, added=0, removed=0, errors=0)
+        st.update(running=True, scanned=0, added=0, removed=0, errors=0, pending=0,
+                  phase="finding", started=time.time(), read_started=None,
+                  expected=self.db.execute("SELECT COUNT(*) FROM tracks").fetchone()[0])
         full = full or self.needs_full_scan
         try:
             with self.lock:
@@ -696,6 +698,7 @@ class Library:
                         if full or known.get(sp) != (stat.st_mtime, stat.st_size):
                             todo.append((p, stat))
             st["pending"] = len(todo)
+            st["phase"], st["read_started"] = "reading", time.time()
 
             def read(item):
                 p, stat = item
@@ -722,6 +725,7 @@ class Library:
                         with self.lock:
                             self.db.commit()
                         batch = 0
+            st["phase"] = "organising"
             gone = [p for p in known if p not in seen
                     and not any(p.startswith(o.rstrip(os.sep) + os.sep) for o in offline)]
             with self.lock:
@@ -737,6 +741,7 @@ class Library:
             st["offline"] = offline
         finally:
             st["running"] = False
+            st["phase"] = None
             st["last"] = time.time()
         log.info("scan done: %s", {k: v for k, v in st.items() if k != "offline"})
         return st
@@ -1442,6 +1447,14 @@ class Library:
         return self._q("""SELECT t.id, t.path, t.mtime, t.is_dsd, t.codec FROM tracks t
             LEFT JOIN analysis a ON a.track_id=t.id
             WHERE a.track_id IS NULL OR a.mtime <> t.mtime OR a.env IS NULL LIMIT ?""", (limit,))
+
+    def analysis_counts(self) -> tuple[int, int]:
+        """(tracks still to analyse, all tracks)."""
+        with self.lock:
+            total = self.db.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+            todo = self.db.execute("""SELECT COUNT(*) FROM tracks t LEFT JOIN analysis a ON a.track_id=t.id
+                WHERE a.track_id IS NULL OR a.mtime <> t.mtime OR a.env IS NULL""").fetchone()[0]
+        return todo, total
 
     def store_analysis(self, track_id, mtime, res: dict):
         with self.lock:

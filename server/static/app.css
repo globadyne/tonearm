@@ -691,3 +691,15 @@ details.drawer { border-top-color: color-mix(in srgb, var(--line) 70%, transpare
 .zc-vol { align-items: center; gap: 8px; }
 .zc-vol .small { white-space: nowrap; }
 .vol-panel h3 { font-family: var(--title); }
+
+/* scan / analysis progress */
+.progs { display: grid; gap: 12px; margin: 12px 0 4px; max-width: 560px; }
+.prog-top { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 14px; }
+.prog-label { display: inline-flex; align-items: center; gap: 8px; }
+.prog-pct { font-variant-numeric: tabular-nums; color: var(--muted); }
+.prog-track { height: 6px; border-radius: 999px; background: var(--surface2, var(--line)); overflow: hidden; margin: 6px 0 4px; }
+.prog-fill { height: 100%; border-radius: inherit; background: var(--amber); transition: width .6s ease; }
+.prog-fill.indet { animation: prog-slide 1.4s ease-in-out infinite; }
+@keyframes prog-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+@media (prefers-reduced-motion: reduce) { .prog-fill { transition: none; } .prog-fill.indet { animation: none; } }
+#home-status .progs { width: min(560px, 100%); }

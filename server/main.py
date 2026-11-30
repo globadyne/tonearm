@@ -10,6 +10,7 @@ import re
 import socket
 import sys
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -201,8 +202,53 @@ app.add_middleware(SelectiveGZip)
 @app.get("/api/stats")
 def stats():
     return {"library": library.stats(), "scan": library.scan_state, "analysis": analyzer.state,
-            "ram_cache": prefetch.cache.stats(),
+            "progress": progress(), "ram_cache": prefetch.cache.stats(),
             "source_media": SOURCE_MEDIA}
+
+
+_prog_cache: dict = {"t": 0.0, "v": None}
+
+
+def progress() -> dict:
+    """Scan and analysis progress: phase, percentage, counts, time left (when it can be told)."""
+    now = time.time()
+    st = library.scan_state
+    scan = {"running": st["running"]}
+    if st["running"]:
+        phase = st.get("phase") or "finding"
+        scan["phase"] = phase
+        if phase == "finding":
+            # walking the folders: compared with how many files the library had last time
+            exp = st.get("expected") or 0
+            scan.update(done=st["scanned"], total=exp or None,
+                        percent=min(99, round(100 * st["scanned"] / exp)) if exp else None)
+        elif phase == "reading":
+            done = st["added"] + st["errors"]
+            total = st.get("pending") or 0
+            scan.update(done=done, total=total, percent=round(100 * done / total) if total else 100)
+            el = now - (st.get("read_started") or now)
+            if done > 20 and el > 3:
+                scan["eta_s"] = round((total - done) * el / done)
+        else:
+            scan.update(percent=100)
+    # analysis: counted from the database (cached briefly: it's a full count)
+    if now - _prog_cache["t"] > 3 or _prog_cache["v"] is None:
+        _prog_cache.update(t=now, v=library.analysis_counts())
+    todo, total = _prog_cache["v"]
+    an = {"running": analyzer.state["running"], "done": total - todo, "total": total, "to_go": todo,
+          "percent": round(100 * (total - todo) / total, 1) if total else 100,
+          "waiting_for_scan": bool(todo and st["running"]),
+          "paused": todo > 0 and config.ANALYSIS_WORKERS <= 0}
+    r = analyzer.rate()
+    if r and todo:
+        an["per_min"] = round(r * 60)
+        an["eta_s"] = round(todo / r)
+    return {"scan": scan, "analysis": an}
+
+
+@app.get("/api/progress")
+def get_progress():
+    return progress()
 
 
 @app.get("/api/info")
@@ -223,7 +269,8 @@ def home():
     """The home page: what you've played, what's new, and the state of the library."""
     return {"played": library.recently_played(), "added": library.recently_added(),
             "new_versions": library.new_versions(), "week": library.week_summary(),
-            "library": library.stats(), "scan": library.scan_state, "analysis": analyzer.state}
+            "library": library.stats(), "scan": library.scan_state, "analysis": analyzer.state,
+            "progress": progress()}
 
 
 @app.get("/api/albums")

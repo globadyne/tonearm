@@ -713,10 +713,8 @@ async function renderHome() {
   if (w.hours) bits.push(`${w.hours} h listened`);
   $("#synopsis").innerHTML = bits.join(" · ");
   renderHomeZones();
-  const st = [];
-  if (h.scan?.running) st.push(`Scanning your music: ${h.scan.scanned.toLocaleString()} files checked${h.scan.added ? `, ${h.scan.added} new` : ""}`);
-  if (h.analysis?.running) st.push(`Analysing waveforms and dynamic range${h.analysis.pending ? `: ${h.analysis.pending.toLocaleString()} to go` : ""}`);
-  $("#home-status").innerHTML = st.map((x) => `<span class="status-pill"><span class="spin"></span>${esc(x)}</span>`).join("");
+  $("#home-status").innerHTML = progressHTML(h.progress);
+  watchProgress($("#home-status"));
   const shelf = (title, list, more) => list.length ? `<section class="home-sec shelf" aria-label="${esc(title)}">
       <div class="shelf-head"><h2>${esc(title)}</h2>${more || ""}</div>
       <div class="shelf-row">${list.map(albumCard).join("")}</div></section>` : "";
@@ -1301,6 +1299,53 @@ async function renderDsp(el, z) {
   };
 }
 
+/* Library scan and analysis progress: bars with percentage, counts and time left */
+function fmtEta(s) {
+  if (s == null) return "";
+  if (s < 90) return "under 2 min left";
+  if (s < 3600) return `about ${Math.round(s / 60)} min left`;
+  const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
+  return `about ${h} h${m ? ` ${m} min` : ""} left`;
+}
+function progressHTML(p, { idle = false } = {}) {
+  if (!p) return "";
+  const bar = (label, pct, detail, busy) => `<div class="prog" role="group" aria-label="${esc(label)}">
+      <div class="prog-top"><span class="prog-label">${busy ? `<span class="spin"></span>` : ""}${esc(label)}</span>
+        <span class="prog-pct">${pct == null ? "" : `${Math.floor(pct)}%`}</span></div>
+      <div class="prog-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" ${pct == null ? "" : `aria-valuenow="${Math.floor(pct)}"`}>
+        <div class="prog-fill ${pct == null ? "indet" : ""}" style="width:${pct == null ? 30 : Math.max(1, pct)}%"></div></div>
+      <div class="prog-detail faint small">${esc(detail)}</div></div>`;
+  const out = [];
+  const sc = p.scan, an = p.analysis;
+  if (sc.running) {
+    if (sc.phase === "finding") out.push(bar("Scanning: finding files", sc.percent,
+      `${sc.done.toLocaleString()} files found${sc.total ? ` (the library had ${sc.total.toLocaleString()} last time)` : ""}`, true));
+    else if (sc.phase === "reading") out.push(bar("Scanning: reading tags", sc.percent,
+      `${sc.done.toLocaleString()} of ${sc.total.toLocaleString()} new or changed files${sc.eta_s != null ? ` · ${fmtEta(sc.eta_s)}` : ""}`, true));
+    else out.push(bar("Scanning: sorting albums and versions", null, "Almost done", true));
+  }
+  if (an.to_go > 0 && (an.running || an.waiting_for_scan || idle)) {
+    const detail = an.waiting_for_scan ? `${an.to_go.toLocaleString()} tracks to go; starts when the scan finishes`
+      : an.paused ? `${an.to_go.toLocaleString()} tracks to go; paused (TONEARM_ANALYSIS_WORKERS is 0)`
+      : `${an.done.toLocaleString()} of ${an.total.toLocaleString()} tracks${an.per_min ? ` · ${an.per_min.toLocaleString()} a minute` : ""}${an.eta_s != null ? ` · ${fmtEta(an.eta_s)}` : ""}`;
+    out.push(bar("Measuring waveforms and dynamic range", an.percent, detail, an.running));
+  }
+  return out.length ? `<div class="progs">${out.join("")}</div>` : "";
+}
+let progTimer = null;
+function watchProgress(el, opts) {
+  clearTimeout(progTimer);
+  const tick = async () => {
+    if (!el.isConnected) return;
+    const p = await api("/api/progress").catch(() => null);
+    if (!el.isConnected) return;
+    el.innerHTML = progressHTML(p, opts);
+    const busy = p && (p.scan.running || p.analysis.running || p.analysis.waiting_for_scan);
+    progTimer = setTimeout(tick, busy ? 2000 : 15000);
+  };
+  tick();
+}
+
 async function renderSettings() {
   setNav("settings");
   const cur = store.get("theme", null);
@@ -1341,8 +1386,9 @@ async function renderSettings() {
     <h2>Library</h2>
     <p>${pl(L.albums, "album")} in ${pl(L.works, "work")}, ${pl(L.tracks, "track")}${L.dsd_tracks ? `, ${L.dsd_tracks} in DSD` : ""}.
       ${L.multi_version_works === 1 ? "1 work has" : `${L.multi_version_works} works have`} more than one version.</p>
-    <p class="muted">${sc.running ? `Scanning now: ${sc.scanned} files checked.` : sc.last ? `Last scanned ${new Date(sc.last * 1000).toLocaleString()}.` : ""}
-      ${an.running ? ` Measuring waveforms and dynamic range (${L.analysed} of ${L.tracks} done).` : ` Waveforms and dynamic range measured for ${L.analysed} of ${L.tracks} tracks.`}</p>
+    <p class="muted">${sc.last && !sc.running ? `Last scanned ${new Date(sc.last * 1000).toLocaleString()}.` : ""}
+      ${st.progress && !st.progress.analysis.to_go ? ` Waveforms and dynamic range measured for all ${L.tracks.toLocaleString()} tracks.` : ""}</p>
+    <div id="lib-progress">${progressHTML(st.progress, { idle: true })}</div>
     ${sc.offline?.length ? `<p style="color:var(--rose)">Not found during the last scan, so their albums were kept: ${sc.offline.map(esc).join(", ")}. Check the drive or share is mounted.</p>` : ""}
     <div class="actions">
       <button class="btn" id="rescan">Scan for changes</button>
@@ -1388,8 +1434,9 @@ async function renderSettings() {
     await api("/api/metadata/settings", { method: "PUT", body: { discogs_token: "", acoustid_key: "" } });
     toast("Saved keys removed"); renderSettings();
   });
-  $("#rescan").onclick = async () => { await api("/api/scan", { method: "POST" }); toast("Scanning for changes"); };
-  $("#fullscan").onclick = async () => { await api("/api/scan?full=true", { method: "POST" }); toast("Re-reading every file's tags"); };
+  $("#rescan").onclick = async () => { await api("/api/scan", { method: "POST" }); toast("Scanning for changes"); watchProgress($("#lib-progress"), { idle: true }); };
+  $("#fullscan").onclick = async () => { await api("/api/scan?full=true", { method: "POST" }); toast("Re-reading every file's tags"); watchProgress($("#lib-progress"), { idle: true }); };
+  watchProgress($("#lib-progress"), { idle: true });
 }
 
 /* ---------------- router ---------------- */
