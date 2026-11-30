@@ -19,3 +19,4 @@ settings.json
 .DS_Store
 Thumbs.db
 /out/
+!windows/tonearm.spec
