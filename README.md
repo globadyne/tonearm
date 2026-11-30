@@ -119,18 +119,23 @@ on whenever you listen; it needs to see your music folders.
 
 1. Install Python 3.11+ from python.org (on Windows, tick "Add python.exe to PATH").
 2. Double-click **Start Tonearm.bat** (Windows) or **Start Tonearm.command** (Mac).
-   The first run sets itself up, creates `tonearm.conf` and opens it.
-3. Set `TONEARM_MUSIC` to your music folders, separated by `|`
-   (e.g. `D:\Music|E:\Vinyl Rips` or `/Volumes/Music|/Volumes/Archive`). Save, run it again.
-4. Open the address it prints (`http://this-computer:8686`) on your phone.
+   The first run sets itself up (a minute or two), then Tonearm opens in your browser.
+3. Choose your music folders in the welcome screen's folder browser. Tonearm scans
+   them and albums appear as they're found. Add or remove folders later in Settings.
+4. To play to a DAC on that Windows PC, open the zone menu (speaker button), pick the
+   PC, and choose your DAC under "Output device". It's remembered from then on.
 
-ffmpeg comes bundled; no separate install. Windows asks once to allow Tonearm
-through the firewall: allow it on private networks, or the Eversolo and Apple TVs
-can't fetch music. On a Mac, give it Full Disk Access if your music is on an external drive.
+Keep the Tonearm window open while listening; closing it stops Tonearm (and the PC's
+player with it). ffmpeg comes bundled. Windows asks once to allow Tonearm through the
+firewall: allow it on private networks so the Eversolo and Apple TVs can reach it.
+On a Mac, give it Full Disk Access if your music is on an external drive.
+
+On Windows the launcher also starts Tonearm's player for that PC in a minimized
+window. On another PC that only plays (no server), double-click **Start Player.bat**:
+it finds the Tonearm server on your network by itself.
 
 Start at boot: on Windows, create a Task Scheduler task "At log on" running
-`Start Tonearm.bat` (or wrap `venv\Scripts\python -m server.main` as a service with NSSM).
-On a Mac, edit and load `com.tonearm.core.plist` (instructions inside).
+`Start Tonearm.bat`. On a Mac, edit and load `com.tonearm.core.plist` (instructions inside).
 
 ### Docker (NAS / Linux server)
 
@@ -151,8 +156,10 @@ Python 3.11+ and ffmpeg, then run `./"Start Tonearm.command"`, or see
 
 ### Settings
 
-Settings go in `tonearm.conf` (template: `tonearm.conf.example`) or environment
-variables, which take priority. Defaults: music in your Music folder; data in
+Music folders, metadata keys, themes and output devices are set in the app.
+Everything else goes in `tonearm.conf` (template: `tonearm.conf.example`) or
+environment variables, which take priority. Music folders set by an environment
+variable (as in Docker) are shown read-only in the app. Defaults: music in your Music folder; data in
 `%LOCALAPPDATA%\Tonearm` (Windows), `~/Library/Application Support/Tonearm` (Mac),
 `~/.local/share/tonearm` (Linux), `/data` (Docker). Keep data on an SSD.
 
@@ -194,18 +201,21 @@ place a native rewrite would add robustness is the Windows agent's real-time
 audio callback; that's the natural candidate for Rust if you ever hear glitches
 under heavy PC load.
 
-## Windows endpoint (Tonearm Agent)
+## Windows player (Tonearm Agent)
 
-1. Install Python 3.11+ on the PC, then run `agent\build_windows.bat` to build
-   `dist\TonearmAgent.exe` (or run `python tonearm_agent.py` directly).
-2. `TonearmAgent.exe --list` shows output devices. Pick your DAC's WASAPI entry.
-3. `TonearmAgent.exe --server SERVER-IP:8686 --device "part of the DAC name"`.
-   Settings are remembered, so later runs need no arguments.
-4. The PC appears as a zone; the output device can be changed from the zone menu.
+The player plays bit-perfect through WASAPI exclusive mode, which bypasses the
+Windows mixer: no resampling, volume or effects. DSD is sent as DoP, which nearly
+every DSD-capable USB DAC accepts.
 
-WASAPI exclusive mode bypasses the Windows mixer: no resampling, volume or
-effects. DSD is sent as DoP, which nearly every DSD-capable USB DAC accepts;
-if yours only does native DSD over ASIO, tell me and that path can be added.
+- On the PC running Tonearm, `Start Tonearm.bat` starts it automatically.
+- On any other PC, `Start Player.bat` sets it up and finds the server on the network.
+- It starts on Windows' default output; choose your DAC in the app (zone menu or
+  Settings → Zones → Output device).
+- Before playing, close other apps using the DAC (exclusive mode needs it to itself)
+  and check Sound settings → your DAC → Properties → Advanced → "Allow applications
+  to take exclusive control" is on (the default).
+- Command line, if you prefer: `python agent/tonearm_agent.py --list`,
+  `--server HOST:PORT`, `--device NAME`, `--name NAME`.
 
 ## Layout
 

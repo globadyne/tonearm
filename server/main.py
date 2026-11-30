@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import socket
+import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -76,9 +77,39 @@ async def rescan_loop():
         run_scan()
 
 
+DISCOVERY_PORT = 8687
+
+
+class _DiscoveryResponder(asyncio.DatagramProtocol):
+    """Answers 'TONEARM?' broadcasts so players on the network find this server
+    without anyone typing an address."""
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        if data.strip() == b"TONEARM?":
+            reply = json.dumps({"tonearm": 1, "port": config.HTTP_PORT, "name": socket.gethostname()}).encode()
+            self.transport.sendto(reply, addr)
+
+
+async def start_discovery_responder():
+    loop = asyncio.get_running_loop()
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("", DISCOVERY_PORT))
+        transport, _ = await loop.create_datagram_endpoint(_DiscoveryResponder, sock=sock)
+        return transport
+    except OSError as e:
+        log.info("player discovery responder unavailable (port %s): %s", DISCOVERY_PORT, e)
+        return None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.loop = asyncio.get_running_loop()
+    responder = await start_discovery_responder()
     analyzer.start()
     run_scan()
     tasks = [asyncio.create_task(rescan_loop())]
@@ -90,7 +121,13 @@ async def lifespan(app: FastAPI):
     if discovery:
         tasks.append(asyncio.create_task(AirPlayDiscovery(zones, library).run()))
     log.info("Tonearm Core on %s, music: %s", media_base(), ", ".join(map(str, config.MUSIC_DIRS)))
+    if os.environ.get("TONEARM_OPEN_BROWSER") == "1":
+        # launched by double-click: open the app once the server is accepting requests
+        import webbrowser
+        asyncio.get_running_loop().call_later(1.0, webbrowser.open, f"http://localhost:{config.HTTP_PORT}")
     yield
+    if responder:
+        responder.close()
     for t in tasks:
         t.cancel()
     for z in list(zones.zones.values()):
@@ -230,6 +267,89 @@ async def choose_art(album_id: str, request: Request):
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"art_v": v}
+
+
+# ---------------- music folders (set up from the app) ----------------
+HIDDEN_DIRS = {"$recycle.bin", "system volume information", "recovery", "config.msi", "windows", "program files",
+               "program files (x86)", "programdata", "appdata", "proc", "sys", "dev", "run", "boot", "snap"}
+
+
+def _roots() -> list[dict]:
+    """Starting points for the folder browser: drives on Windows, / elsewhere, plus home and Music."""
+    roots = []
+    if sys.platform == "win32":
+        import string
+        for letter in string.ascii_uppercase:
+            d = f"{letter}:\\"
+            if os.path.exists(d):
+                roots.append({"name": f"{letter}:", "path": d})
+    else:
+        roots.append({"name": "/", "path": "/"})
+        for vol in ("/Volumes", "/mnt", "/media", "/music"):
+            if os.path.isdir(vol):
+                roots.append({"name": vol, "path": vol})
+    home = Path.home()
+    roots.append({"name": "Home", "path": str(home)})
+    if (home / "Music").is_dir():
+        roots.append({"name": "Music", "path": str(home / "Music")})
+    return roots
+
+
+@app.get("/api/fs")
+def browse(path: str | None = None):
+    """Folder names only (never file contents) for choosing music folders."""
+    if not path:
+        return {"path": None, "parent": None, "dirs": [], "roots": _roots(), "audio_files": 0}
+    p = Path(path).expanduser()
+    if not p.is_dir():
+        raise HTTPException(404, "That folder doesn't exist or isn't reachable from the Tonearm server.")
+    dirs, audio = [], 0
+    try:
+        with os.scandir(p) as it:
+            for i, e in enumerate(it):
+                if i > 5000:
+                    break
+                name = e.name
+                try:
+                    if e.is_dir(follow_symlinks=True):
+                        if name.startswith(".") or name.lower() in HIDDEN_DIRS:
+                            continue
+                        dirs.append({"name": name, "path": str(p / name)})
+                    elif os.path.splitext(name)[1].lower() in config.AUDIO_EXTS:
+                        audio += 1
+                except OSError:
+                    continue
+    except PermissionError:
+        raise HTTPException(403, "Tonearm isn't allowed to read that folder.")
+    dirs.sort(key=lambda d: d["name"].lower())
+    parent = str(p.parent) if p.parent != p else None
+    chain = list(reversed([p, *p.parents]))
+    crumbs = [{"name": c.name or str(c), "path": str(c)} for c in chain]
+    return {"path": str(p), "parent": parent, "dirs": dirs, "roots": _roots(), "audio_files": audio, "crumbs": crumbs}
+
+
+@app.get("/api/music-folders")
+def music_folders():
+    st = library.stats()
+    return {"folders": [{"path": str(d), "exists": d.is_dir()} for d in config.MUSIC_DIRS],
+            "source": config.MUSIC_SOURCE, "editable": config.MUSIC_SOURCE != "env",
+            "setup_needed": config.MUSIC_SOURCE == "default" and not st["tracks"],
+            "data_dir": str(config.DATA_DIR)}
+
+
+@app.put("/api/music-folders")
+async def set_music_folders(request: Request):
+    body = await request.json()
+    folders = [f.strip() for f in body.get("folders") or [] if f and f.strip()]
+    bad = [f for f in folders if not Path(f).expanduser().is_dir()]
+    if bad:
+        raise HTTPException(400, f"Not a folder Tonearm can reach: {bad[0]}")
+    try:
+        config.set_music_dirs([str(Path(f).expanduser()) for f in dict.fromkeys(folders)])
+    except PermissionError as e:
+        raise HTTPException(409, f"{e}. Change it in docker-compose.yml or the service settings.")
+    run_scan()
+    return music_folders()
 
 
 # ---------------- online metadata (Find release) ----------------

@@ -281,6 +281,79 @@ async function openArtPicker(albumId) {
   $("#art-close").onclick = closeZones;
 }
 
+/* ---------------- music folders: chosen in the app ---------------- */
+async function saveFolders(folders) {
+  const r = await api("/api/music-folders", { method: "PUT", body: { folders } });
+  S.stats = null;
+  return r;
+}
+
+/* Browse folders on the Tonearm server (names only) and pick one. */
+async function openFolderPicker(onPick, startPath) {
+  let cur = startPath || null;
+  async function show(path) {
+    let d;
+    try { d = await api(`/api/fs${path ? `?path=${encodeURIComponent(path)}` : ""}`); }
+    catch (e) { toast(e.message); if (path) return show(null); return; }
+    cur = d.path;
+    const crumbs = (d.crumbs || []).map((c) => `<button class="crumb" data-go="${esc(c.path)}">${esc(c.name)}</button>`);
+    openSheet(`<h2 style="margin-top:0">Choose a music folder</h2>
+      <p class="muted" style="font-size:14px">Folders on the computer running Tonearm. Pick the folder that holds your music; Tonearm looks inside all its subfolders.</p>
+      <div class="roots">${d.roots.map((r) => `<button class="btn ghost" data-go="${esc(r.path)}">${esc(r.name)}</button>`).join("")}</div>
+      <form id="fp-form" class="fp-path"><label class="sr" for="fp-input">Folder path</label>
+        <input type="text" id="fp-input" value="${esc(d.path || "")}" placeholder="Type or paste a folder path, e.g. D:\\Music"><button class="btn" type="submit">Go</button></form>
+      ${d.path ? `<div class="crumbs">${crumbs.join('<span class="faint">›</span>')}</div>
+        <ul class="list fp-list">
+          ${d.parent ? `<li><button class="fp-dir" data-go="${esc(d.parent)}"><span class="faint">↑</span> Up one level</button></li>` : ""}
+          ${d.dirs.map((x) => `<li><button class="fp-dir" data-go="${esc(x.path)}">${esc(x.name)}</button></li>`).join("") || `<li class="faint" style="padding:10px 4px">No subfolders here.</li>`}
+        </ul>
+        <div class="fp-foot"><span class="faint" style="font-size:14px">${d.audio_files ? `${pl(d.audio_files, "audio file")} directly in this folder` : "Subfolders are included"}</span>
+          <button class="btn primary" id="fp-use">Use this folder</button></div>`
+      : `<p class="faint">Pick a drive or location above to start.</p>`}
+      <div class="actions"><button class="btn ghost" id="fp-cancel">Cancel</button></div>`);
+    const sheet = $("#sheet");
+    sheet.querySelectorAll("[data-go]").forEach((b) => b.onclick = () => show(b.dataset.go));
+    $("#fp-form").onsubmit = (e) => { e.preventDefault(); const v = $("#fp-input").value.trim(); if (v) show(v); };
+    $("#fp-cancel").onclick = closeZones;
+    $("#fp-use") && ($("#fp-use").onclick = async () => { closeZones(); await onPick(cur); });
+  }
+  await show(cur);
+}
+
+function foldersHTML(mf) {
+  if (!mf.folders.length) return `<p class="muted">No music folders yet.</p>`;
+  return `<ul class="list">${mf.folders.map((f, i) => `<li><span class="grow" style="overflow-wrap:anywhere">${esc(f.path)}
+    ${f.exists ? "" : `<div style="color:var(--rose);font-size:13px">Not found: is the drive connected?</div>`}</span>
+    ${mf.editable ? `<button class="x" data-rmf="${i}" aria-label="Remove ${esc(f.path)}">✕</button>` : ""}</li>`).join("")}</ul>`;
+}
+
+let setupPending = null;
+async function renderSetup(mf) {
+  // On a fresh install the listed folder is only a guess; start empty and offer it if it exists.
+  if (setupPending === null) setupPending = mf.source === "default" ? [] : mf.folders.map((f) => f.path);
+  const guess = mf.source === "default" ? mf.folders.find((f) => f.exists && !setupPending.includes(f.path)) : null;
+  const list = { ...mf, editable: true, folders: setupPending.map((p) => ({ path: p, exists: true })) };
+  view.innerHTML = `<div class="setup">
+    <h1>Welcome to Tonearm</h1>
+    <p class="muted" style="font-size:18px;max-width:52ch">Choose the folders that hold your music. Tonearm reads them without changing anything, then builds your library, groups versions and measures every track in the background.</p>
+    ${setupPending.length ? `<div>${foldersHTML(list)}</div>` : ""}
+    ${guess ? `<button class="btn ghost" id="setup-guess" style="justify-self:start">Use ${esc(guess.path)}</button>` : ""}
+    <div class="actions">
+      ${setupPending.length ? `<button class="btn primary" id="setup-done">Start scanning</button>` : ""}
+      <button class="btn ${setupPending.length ? "" : "primary"}" id="setup-add">${setupPending.length ? "Add another folder" : "Choose music folder"}</button>
+    </div>
+    <p class="faint" style="font-size:14px;margin-top:18px">Your database and artwork cache are kept in ${esc(mf.data_dir)}.</p>
+  </div>`;
+  const rerender = () => renderSetup(mf);
+  $("#setup-add").onclick = () => openFolderPicker(async (p) => { setupPending = [...new Set([...setupPending, p])]; rerender(); });
+  $("#setup-guess") && ($("#setup-guess").onclick = () => { setupPending.push(guess.path); rerender(); });
+  $("#setup-done") && ($("#setup-done").onclick = async () => {
+    try { await saveFolders(setupPending); setupPending = null; toast("Scanning your music"); route(); }
+    catch (e) { toast(e.message); }
+  });
+  view.querySelectorAll("[data-rmf]").forEach((b) => b.onclick = () => { setupPending.splice(+b.dataset.rmf, 1); rerender(); });
+}
+
 /* ---------------- Find release (MusicBrainz, Discogs, AcoustID) ---------------- */
 const SRC_NAME = { musicbrainz: "MusicBrainz", discogs: "Discogs", acoustid: "AcoustID" };
 let lookupState = { q: null, sources: store.get("lookup-sources", ["musicbrainz", "discogs"]) };
@@ -446,6 +519,8 @@ function connect() {
       if (zone()?.now_playing?.id === m.track_id) peaksFor(m.track_id).then(renderPosition);
     } else if (m.type === "library") {
       S.stats = m.stats; railStats();
+      // a scan finished: refresh library-style pages so new albums appear without a reload
+      if (/^(#\/?)?$|^#\/(versions|artists)\b/.test(location.hash) && !document.querySelector(".sheet.open")) route();
     } else if (m.type === "verify") {
       S.verify[m.track_id] = m.result;
       const el = document.querySelector(`[data-verify="${m.track_id}"]`);
@@ -493,6 +568,10 @@ function albumCard(a) {
 
 async function renderLibrary(artist) {
   setNav(artist ? "artists" : "lib");
+  if (!artist) {
+    const mf = await api("/api/music-folders").catch(() => null);
+    if (mf && mf.setup_needed) return renderSetup(mf);
+  }
   const L = S.lib;
   const qs = new URLSearchParams({ sort: L.sort, group: L.group });
   if (L.fmt) qs.set("fmt", L.fmt);
@@ -925,8 +1004,14 @@ async function renderSettings() {
   const st = await api("/api/stats");
   const md = await api("/api/metadata/settings");
   const L = st.library, sc = st.scan, an = st.analysis;
+  const mf = await api("/api/music-folders");
   view.innerHTML = `<h1 style="margin:10px 0 18px">Settings</h1>
-    <h2 style="margin-top:0">Appearance</h2>
+    <h2 style="margin-top:0">Music folders</h2>
+    <div id="mf-list">${foldersHTML(mf)}</div>
+    ${mf.editable ? `<div class="actions"><button class="btn" id="mf-add">Add folder</button></div>`
+      : `<p class="faint" style="font-size:14px">Set by the server's TONEARM_MUSIC setting (for example in docker-compose.yml), so they're changed there.</p>`}
+
+    <h2>Appearance</h2>
     <div class="themes" role="radiogroup" aria-label="Theme">${THEMES.map((t) => `
       <button class="theme-opt" role="radio" aria-checked="${t.id === cur}" data-theme-id="${t.id ?? ""}">
         <span class="swatch" aria-hidden="true">${t.sw.map((c) => `<span style="background:${c}"></span>`).join("")}</span>
@@ -964,11 +1049,25 @@ async function renderSettings() {
     <h2>Zones</h2>
     ${Object.values(S.zones).length ? `<ul class="list">${Object.values(S.zones).map((z) => `<li>
       <svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg>
-      <span class="grow"><div>${esc(z.name)}</div><div class="faint" style="font-size:14px">${zoneSubtitle(z)}</div></span></li>`).join("")}</ul>` : ""}
+      <span class="grow"><div>${esc(z.name)}</div><div class="faint" style="font-size:14px">${zoneSubtitle(z)}</div>
+        ${z.kind === "agent" && z.details?.devices?.length ? `<label class="field" style="margin-top:6px">Output device
+          <select data-agent-dev="${esc(z.id)}">${z.details.devices.map((d) => `<option value="${esc(d.id)}" ${d.id === z.details.device ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select></label>` : ""}</span></li>`).join("")}</ul>` : ""}
     <p class="muted" style="margin-top:10px">DLNA renderers and Apple TVs are found automatically. If one doesn't appear, add its description URL to TONEARM_RENDERERS on the server. Windows PCs join when Tonearm Agent runs on them.</p>`;
   view.querySelectorAll("[data-theme-id]").forEach((b) => b.onclick = () => {
     applyTheme(b.dataset.themeId || null);
     view.querySelectorAll("[data-theme-id]").forEach((x) => x.setAttribute("aria-checked", x === b ? "true" : "false"));
+  });
+  $("#mf-add") && ($("#mf-add").onclick = () => openFolderPicker(async (p) => {
+    try { await saveFolders([...mf.folders.map((f) => f.path), p]); toast("Folder added; scanning"); renderSettings(); }
+    catch (e) { toast(e.message); }
+  }));
+  view.querySelectorAll("[data-rmf]").forEach((b) => b.onclick = async () => {
+    const keep = mf.folders.filter((_, i) => i !== +b.dataset.rmf).map((f) => f.path);
+    try { await saveFolders(keep); toast("Folder removed from the library"); renderSettings(); } catch (e) { toast(e.message); }
+  });
+  view.querySelectorAll("[data-agent-dev]").forEach((sel) => sel.onchange = async () => {
+    await api(`/api/zones/${encodeURIComponent(sel.dataset.agentDev)}/control`, { method: "POST", body: { action: "device", value: sel.value } });
+    toast("Output device changed");
   });
   $("#md-form").onsubmit = async (e) => {
     e.preventDefault();

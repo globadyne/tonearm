@@ -408,3 +408,17 @@ details.sidecar pre {
 .lk-notes { white-space: pre-wrap; font: 13px/1.5 var(--body); background: var(--bg); padding: 10px; border-radius: var(--radius-s); }
 .md-form { display: grid; gap: 14px; max-width: 560px; }
 .sheet h3 { margin: 18px 0 6px; }
+
+/* setup & folder picker */
+.setup { max-width: 640px; padding: 24px 0; display: grid; gap: 14px; }
+.roots { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.fp-path { display: flex; gap: 8px; margin: 8px 0; }
+.crumbs { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin: 6px 0; font-size: 14px; }
+.crumb { background: none; border: 0; padding: 2px 4px; color: var(--muted); }
+.crumb:last-child { color: var(--text); font-weight: 600; }
+.fp-list { max-height: 44vh; overflow: auto; }
+.fp-list li { padding: 0; }
+.fp-dir { width: 100%; text-align: left; background: none; border: 0; padding: 10px 6px; overflow-wrap: anywhere; }
+.fp-dir:hover { background: var(--surface-2); }
+.fp-foot { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-top: 10px; }
+.grid > .empty { grid-column: 1 / -1; }

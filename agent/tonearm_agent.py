@@ -92,6 +92,18 @@ class SoundDeviceOutput(Output):
                         "default_rate": d["default_samplerate"]})
         return out
 
+    @staticmethod
+    def default_device():
+        """Windows' default playback device, as its WASAPI entry (what the user hears today)."""
+        import sounddevice as sd
+        for api in sd.query_hostapis():
+            if "WASAPI" in api["name"] and api.get("default_output_device", -1) >= 0:
+                return str(api["default_output_device"])
+        try:
+            return str(sd.default.device[1])
+        except Exception:
+            return None
+
     def _extra(self):
         info = self.sd.query_devices(self.device)
         api = self.sd.query_hostapis(info["hostapi"])["name"]
@@ -384,6 +396,37 @@ class Player:
 
 
 # ---------------------------------------------------------------- network
+DISCOVERY_PORT = 8687
+
+
+def discover_server(timeout: float = 1.5) -> str | None:
+    """Find a Tonearm server: ask this computer first, then broadcast on the LAN."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.settimeout(timeout)
+    try:
+        for target in ("127.0.0.1", "255.255.255.255"):
+            try:
+                s.sendto(b"TONEARM?", (target, DISCOVERY_PORT))
+            except OSError:
+                continue
+        while True:
+            try:
+                data, addr = s.recvfrom(2048)
+            except socket.timeout:
+                return None
+            try:
+                info = json.loads(data)
+            except ValueError:
+                continue
+            if info.get("tonearm"):
+                host = "127.0.0.1" if addr[0].startswith("127.") else addr[0]
+                log.info("found Tonearm on %s (%s)", info.get("name"), host)
+                return f"{host}:{info.get('port', 8686)}"
+    finally:
+        s.close()
+
+
 async def run(args):
     import websockets
 
@@ -392,9 +435,6 @@ async def run(args):
     cfg["agent_id"] = agent_id
     if args.server:
         cfg["server"] = args.server
-    if not cfg.get("server"):
-        print("Use --server HOST:PORT (e.g. --server 192.168.1.20:8686) the first time.")
-        return
     backend = NullOutput if args.null else SoundDeviceOutput
     devices = backend.list_devices()
     device = args.device or cfg.get("device")
@@ -402,8 +442,12 @@ async def run(args):
         match = [d for d in devices if device.lower() in d["name"].lower()]
         device = match[0]["id"] if match else None
     if not device:
-        prefer = [d for d in devices if "WASAPI" in d.get("api", "")] or devices
-        device = prefer[0]["id"] if prefer else None
+        # nothing chosen yet: start on Windows' own default output; switch to the
+        # DAC from the zone menu in the web app
+        device = backend.default_device() if hasattr(backend, "default_device") else None
+        if not device:
+            prefer = [d for d in devices if "WASAPI" in d.get("api", "")] or devices
+            device = prefer[0]["id"] if prefer else None
     cfg["device"] = device
     save_config(cfg)
     name = args.name or cfg.get("name") or socket.gethostname()
@@ -421,11 +465,26 @@ async def run(args):
                 log.exception("device error")
     threading.Thread(target=device_loop, daemon=True).start()
 
-    url = f"ws://{cfg['server']}/ws/agent"
+    lost_since = None
+    connected_once = False
     while True:
+        if args.follow_server and connected_once and lost_since and time.monotonic() - lost_since > 15:
+            log.info("Tonearm server stopped; exiting")
+            return
+        server = args.server or cfg.get("server") if not args.discover else None
+        if not server:
+            server = await asyncio.to_thread(discover_server)
+            if not server:
+                log.info("looking for a Tonearm server on the network...")
+                await asyncio.sleep(3)
+                continue
+        url = f"ws://{server}/ws/agent"
+        cfg["server"] = server
         try:
-            async with websockets.connect(url, max_size=None, ping_interval=20) as ws:
-                log.info("connected to %s as '%s'", cfg["server"], name)
+            async with websockets.connect(url, max_size=None, ping_interval=20, open_timeout=5) as ws:
+                save_config(cfg)
+                connected_once, lost_since = True, None
+                log.info("connected to %s as '%s'", server, name)
                 await ws.send(json.dumps({"type": "hello", "agent_id": agent_id, "name": name,
                                           "version": VERSION, "devices": devices, "device": device}))
                 cur = {"session": 0, "seg": None, "fmt": None}
@@ -465,14 +524,20 @@ async def run(args):
                 finally:
                     rep.cancel()
         except Exception as e:
-            log.warning("connection lost (%s); retrying in 3 s", e)
+            log.warning("can't reach Tonearm at %s (%s); retrying", server, e)
+            lost_since = lost_since or time.monotonic()
             player.flush(-1)
+            if not args.server:
+                cfg.pop("server", None)   # look the server up again, it may have moved
             await asyncio.sleep(3)
 
 
 def main():
     ap = argparse.ArgumentParser(description="Tonearm Agent - bit-perfect endpoint")
-    ap.add_argument("--server", help="Tonearm Core address, HOST:PORT")
+    ap.add_argument("--server", help="Tonearm Core address, HOST:PORT (found automatically if left out)")
+    ap.add_argument("--discover", action="store_true", help="ignore the saved server and look it up on the network")
+    ap.add_argument("--follow-server", action="store_true",
+                    help="exit when the server goes away (used when started alongside it)")
     ap.add_argument("--device", help="output device id or part of its name")
     ap.add_argument("--name", help="zone name shown in Tonearm")
     ap.add_argument("--list", action="store_true", help="list output devices and exit")
