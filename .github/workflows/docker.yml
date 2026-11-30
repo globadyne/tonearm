@@ -35,7 +35,7 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Smoke test
         run: |
-          docker run -d --name t -p 8686:8686 -e TONEARM_MUSIC=/tmp ghcr.io/${{ github.repository_owner }}/tonearm:latest
+          docker run -d --name tonearm-smoke -p 8686:8686 -e TONEARM_MUSIC=/tmp ghcr.io/${{ github.repository_owner }}/tonearm:latest
           for i in $(seq 1 40); do curl -sf http://127.0.0.1:8686/api/info && break; sleep 2; done
           curl -sf http://127.0.0.1:8686/api/dsp | grep -q '"available":true'
           curl -sf -o /dev/null http://127.0.0.1:8686/app/
