@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import mimetypes
@@ -1216,7 +1217,16 @@ if APP_WEB.is_dir():
 
 @app.get("/")
 def index():
-    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+    # scripts and styles carry a fingerprint of their contents: after an update the
+    # window (or browser) fetches the new ones instead of using a cached copy
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    for name in ("app.js", "app.css"):
+        try:
+            tag = hashlib.sha1((STATIC / name).read_bytes()).hexdigest()[:10]
+        except OSError:
+            continue
+        html = html.replace(f"/static/{name}\"", f"/static/{name}?v={tag}\"")
+    return Response(html, media_type="text/html", headers={"Cache-Control": "no-cache"})
 
 
 def main():

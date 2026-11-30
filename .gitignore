@@ -20,3 +20,4 @@ settings.json
 Thumbs.db
 /out/
 !desktop/tonearm.spec
+desktop/build_version.txt

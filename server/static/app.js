@@ -1488,7 +1488,8 @@ async function renderAppServer() {
   const info = await window.pywebview.api.app_info();
   el.hidden = false;
   el.innerHTML = `<h2 style="margin-top:0">Library server</h2>
-    <p class="muted" style="margin:0 0 8px">This app uses the library on <b>${esc(info.label)}</b>${info.server === "local" ? ", which it runs itself" : ""}.</p>
+    <p class="muted" style="margin:0 0 8px">This app uses the library on <b>${esc(info.label)}</b>${info.server === "local" ? ", which it runs itself" : ""}.
+      <span class="faint">Tonearm app ${esc(info.version || "")}</span></p>
     <div class="actions"><button class="btn" id="app-server-change">Change library server…</button></div>`;
   $("#app-server-change").onclick = async () => {
     const r = await window.pywebview.api.choose_server();

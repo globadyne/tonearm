@@ -140,6 +140,15 @@ def run_server():
     server_main.main()
 
 
+def app_version() -> str:
+    for p in (HERE / "build_version.txt", Path(__file__).resolve().parent / "build_version.txt"):
+        try:
+            return p.read_text().strip()
+        except OSError:
+            pass
+    return "dev"
+
+
 def player_args(extra: list[str] | None = None) -> list[str]:
     url = server_url()
     if url == URL:
@@ -182,7 +191,8 @@ def run_window():
 
         def app_info(self):
             cur = load_cfg().get("server", "local")
-            return {"server": cur, "label": "This computer" if cur == "local" else cur.split("://", 1)[-1]}
+            return {"server": cur, "label": "This computer" if cur == "local" else cur.split("://", 1)[-1],
+                    "version": app_version()}
 
         def choose_server(self):
             before = load_cfg().get("server", "local")

@@ -12,6 +12,10 @@ ARCH = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
 engine = f"tonearm-dsp-macos-{ARCH}" if MAC else "tonearm-dsp-windows-x64.exe"
 
 datas = [(os.path.join(ROOT, "server", "static"), "server/static")]
+VERSION = os.environ.get("TONEARM_VERSION", "1.0.0")
+with open(os.path.join(ROOT, "desktop", "build_version.txt"), "w") as _f:
+    _f.write(VERSION)
+datas.append((os.path.join(ROOT, "desktop", "build_version.txt"), "."))
 binaries = [(os.path.join(ROOT, "dsp", "bin", engine), "dsp/bin")]   # a binary: kept executable, and signed on a Mac
 _rust_player = os.path.join(ROOT, "player", "bin", "tonearm-player-windows-x64.exe")
 if not MAC and os.path.exists(_rust_player):
@@ -52,7 +56,8 @@ if MAC:
         info_plist={
             "CFBundleName": "Tonearm",
             "CFBundleDisplayName": "Tonearm",
-            "CFBundleShortVersionString": os.environ.get("TONEARM_VERSION", "0.1"),
+            "CFBundleShortVersionString": VERSION,
+            "CFBundleVersion": VERSION,
             "LSUIElement": True,                         # lives in the menu bar
             "LSMinimumSystemVersion": "11.0",
             "NSHighResolutionCapable": True,
