@@ -1,0 +1,224 @@
+# Tonearm
+
+A self-hosted music player for curators: people who keep several versions of
+the same record (CD, SACD, vinyl rips, tape transfers, remasters) and care
+about where each one came from, with no compromise to sound quality.
+
+- **Core** runs on your Linux box or NAS: library, versions, provenance, web app, streaming.
+- **Endpoints**: DLNA renderers (Eversolo DMP-A8), Apple TVs over AirPlay, and
+  Windows PCs running **Tonearm Agent**.
+- Control everything from the web app on any phone, tablet or computer.
+
+## What reaches each endpoint
+
+| Endpoint | PCM | DSD | Gapless | Volume |
+|---|---|---|---|---|
+| Eversolo / DLNA renderer | Original file, byte for byte | Original DSF/DFF, native | Yes, next track pre-loaded (SetNextAVTransportURI) | Yes, synced both ways, with mute |
+| Windows (Tonearm Agent) | Bit-perfect, WASAPI exclusive | DoP: DSD bits untouched, DAC plays natively | Yes, within the same format | On your DAC (bit-perfect path) |
+| Apple TV (AirPlay) | Converted to 16/44.1 (AirPlay's limit) | Converted to PCM | Yes, one continuous stream | Yes |
+
+The Now Playing screen shows the full signal path and a quality lamp:
+**Bit-perfect** (amber), **Lossless**, or **Converted** (any resampling, dither or DSD→PCM).
+
+Notes:
+- A renderer that doesn't advertise a format gets a FLAC repackage at the original
+  rate and depth (lossless). DST-compressed DFF has no raw DSD, so it is decoded to PCM.
+- A format change between tracks (e.g. 44.1 → 96 kHz, PCM → DSD) reopens the
+  Windows device, as with any bit-perfect player; same-format tracks are seamless.
+- AirPlay shows album-level info on the Apple TV, and pause/seek restart the
+  stream (about 1-2 s), since gapless needs one continuous stream.
+- Eversolo volume: Tonearm sends DLNA volume commands, the same as other control
+  apps, and picks up changes made on the device. The volume is applied inside
+  the Eversolo; the file still arrives untouched.
+- Eversolo display: each track (including the pre-loaded next one) carries title,
+  artist, album, album artist, year, genre and your chosen cover (1200 px JPEG,
+  DLNA JPEG_LRG profile, cache-busted when you change it). How the screen lays
+  that out is up to the Eversolo's firmware.
+
+## Versions and provenance
+
+Albums are assembled from **tags, not folders**. Pieces of one release spread
+across folders or shares are merged when they fit together (no duplicate
+disc/track numbers, same format, no conflicting catalog number, year or
+MusicBrainz release). Two complete copies of the same title stay separate
+versions. Versions are grouped into **works** by MusicBrainz release-group ID,
+or by artist and title with edition text stripped ("2011 Remaster", "[24-96]", "SACD").
+
+Each version can record, without touching your files:
+- Source medium (CD, SACD, DVD-Audio, Blu-ray, Vinyl, Shellac, Cassette,
+  Reel-to-reel, DAT, MiniDisc, Digital), auto-detected from MEDIA tags and folder names
+- Lineage, generation by generation: e.g. Vinyl → Cassette, with equipment per step
+- Mastering (engineer, year, notes), pressing (label, catalog, country, matrix/runout, plant)
+- Transfer (who, when, playback chain, ADC, software, processing, flat transfer)
+- Preferred version, notes
+
+Lineage `.txt`/`.nfo` files, rip logs (EAC, XLD, dBpoweramp…), cue sheets and
+checksum files next to the music are shown with the version.
+
+The **Versions** tab compares versions side by side and aligns their tracks.
+Each cell shows duration, DR, and the difference from the preferred version
+(drift over 0.8% is flagged: speed drift in a tape transfer, or a different edit).
+While a song plays, tapping it in another version switches at the same moment
+for A/B listening.
+
+**Search** covers titles, artists, composers, labels, catalog numbers, barcodes,
+editions, source media, mastering-engineer tags and everything entered in
+provenance, and each result says which field matched.
+
+**Verify integrity** decodes FLAC files and compares the audio with the MD5
+stored in the file when it was encoded; other formats get a full decode test.
+
+**Cover art** prefers local images over embedded art. Every image in the
+album's folders and subfolders (Scans/, Artwork/…) is offered in the picker;
+the default is folder/cover/front.jpg, then a front-looking or largest square
+image. Your choice survives rescans.
+
+**Waveforms and dynamic range** are measured in the background (DR-meter method
+on a 44.1 kHz decode, so hi-res/DSD values are close estimates). Measurement
+never affects what is streamed.
+
+**Themes**: System, Dark, Light, Vintage (1970s keycaps), OLED Black, in Settings.
+
+## Find release: MusicBrainz, Discogs, AcoustID
+
+On any album, **Find release** searches MusicBrainz and Discogs by catalog
+number or barcode (exact edition), falling back to title and artist. Pick a
+release to see, field by field, what it would add to this version's provenance:
+label, catalog, country, year, **matrix / runout**, **pressing plant**,
+**mastering engineer**, lacquer-cut and mastering notes, release notes and a
+reference link. Tick what you want and Apply. Nothing is written to your files.
+
+- **Track timings:** the release's printed timings appear beside each file's
+  measured music length (silence excluded), which is how you spot edits, speed
+  errors and wrong jacket timings.
+- **Covers:** front, back and other scans from Cover Art Archive or Discogs can be
+  added to the cover picker, or used as the cover. They're stored in Tonearm's
+  data folder, not your music folder.
+- **Identify by audio:** for untagged rips, Tonearm fingerprints the first tracks
+  (skipping tape leader) and asks AcoustID which MusicBrainz release they're from.
+- **Grouping:** "Remember this match" links the version to its MusicBrainz release
+  group or Discogs master, so versions group correctly even without tags.
+
+Setup, in Settings → Metadata sources (all free):
+- MusicBrainz works with no account; add a contact email, as MusicBrainz asks.
+- Discogs needs a personal access token (discogs.com → Settings → Developers).
+- AcoustID needs an application key (acoustid.org/new-application) and Chromaprint:
+  the Linux/Docker ffmpeg includes it; on Windows/Mac install Chromaprint's `fpcalc`
+  if Settings says fingerprinting is unavailable.
+
+Requests are rate-limited to each service's rules and cached for a day. Keys are
+stored in the data folder (`settings.json`, owner-only permissions) and never sent
+to the web app.
+
+## Install the Core
+
+The Core runs on **Windows, macOS, Linux or Docker**. Pick one machine that is
+on whenever you listen; it needs to see your music folders.
+
+### Windows or Mac (one click)
+
+1. Install Python 3.11+ from python.org (on Windows, tick "Add python.exe to PATH").
+2. Double-click **Start Tonearm.bat** (Windows) or **Start Tonearm.command** (Mac).
+   The first run sets itself up, creates `tonearm.conf` and opens it.
+3. Set `TONEARM_MUSIC` to your music folders, separated by `|`
+   (e.g. `D:\Music|E:\Vinyl Rips` or `/Volumes/Music|/Volumes/Archive`). Save, run it again.
+4. Open the address it prints (`http://this-computer:8686`) on your phone.
+
+ffmpeg comes bundled; no separate install. Windows asks once to allow Tonearm
+through the firewall: allow it on private networks, or the Eversolo and Apple TVs
+can't fetch music. On a Mac, give it Full Disk Access if your music is on an external drive.
+
+Start at boot: on Windows, create a Task Scheduler task "At log on" running
+`Start Tonearm.bat` (or wrap `venv\Scripts\python -m server.main` as a service with NSSM).
+On a Mac, edit and load `com.tonearm.core.plist` (instructions inside).
+
+### Docker (NAS / Linux server)
+
+1. Edit `docker-compose.yml`: point `/path/to/your/music` at your music.
+   For several locations, mount each and set `TONEARM_MUSIC=/music1:/music2`.
+2. `docker compose up -d --build`
+3. Open `http://SERVER-IP:8686` on your phone or computer.
+
+Host networking is required for DLNA and AirPlay discovery. If the Eversolo
+doesn't appear (VLANs, multicast filtering), set `TONEARM_RENDERERS` to its
+description URL. Docker Desktop on Windows/Mac doesn't support host networking
+well, so use the one-click launcher there instead.
+
+### Linux without Docker
+
+Python 3.11+ and ffmpeg, then run `./"Start Tonearm.command"`, or see
+`tonearm.service` for systemd.
+
+### Settings
+
+Settings go in `tonearm.conf` (template: `tonearm.conf.example`) or environment
+variables, which take priority. Defaults: music in your Music folder; data in
+`%LOCALAPPDATA%\Tonearm` (Windows), `~/Library/Application Support/Tonearm` (Mac),
+`~/.local/share/tonearm` (Linux), `/data` (Docker). Keep data on an SSD.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TONEARM_MUSIC` | Music folder | Music folders, separated by `\|` (or `:` / `;` on Windows) |
+| `TONEARM_DATA` | per OS | Database, artwork cache |
+| `TONEARM_PORT` | `8686` | Web/API/streaming port |
+| `TONEARM_HOST` | auto | LAN address endpoints use to fetch audio |
+| `TONEARM_RENDERERS` | | Extra DLNA renderer description URLs |
+| `TONEARM_RESCAN` | `3600` | Seconds between automatic rescans (0 = off) |
+| `TONEARM_SCAN_WORKERS` | `4` | Parallel tag readers. About 2 per hard drive is a good start |
+| `TONEARM_ANALYSIS_WORKERS` | `2` | Parallel waveform/DR jobs (0 = only analyse what's playing) |
+| `TONEARM_DB_CACHE_MB` | `512` | SQLite page cache; the database is also memory-mapped |
+| `TONEARM_RAM_CACHE_MB` | `2048` | RAM cache for the current and next tracks (0 = off) |
+
+### Performance at your scale (9 TB, 60k tracks)
+
+Tested against a simulated 60,000-track, 6,000-album library: assembling all
+versions and works takes under 2 s, album lists return in under 50 ms (gzipped
+for the phone), and search and album pages are near-instant.
+
+- Keep `/data` on the SSD (database, artwork cache). Music stays read-only on the HDDs.
+- First tag scan reads headers only: expect tens of minutes. Later scans re-read only changed files.
+- Waveform/DR analysis decodes every file once, so it reads the full 9 TB in the
+  background: roughly a day, limited by the drives. The playing track and the
+  next two jump the queue, so their waveforms appear within seconds anyway.
+- With RAM to spare, `TONEARM_RAM_CACHE_MB=4096` or more is fine. Upcoming tracks
+  are read into memory when a track starts, so a seeking or spun-down drive can
+  never delay a gapless transition. Served bytes are identical to the files.
+- An unmounted drive or offline share is detected and its albums (and their
+  provenance) are kept, not deleted. Settings shows which folders were missing.
+- Network: DSD512 needs about 6 MB/s, a small fraction of a gigabit link.
+
+**Why Python, not Rust, for the Core:** decoding is done by ffmpeg (C), DoP
+packing is vectorised, and the Eversolo pulls original files straight from
+disk, so the Core is limited by the drives rather than the language. The one
+place a native rewrite would add robustness is the Windows agent's real-time
+audio callback; that's the natural candidate for Rust if you ever hear glitches
+under heavy PC load.
+
+## Windows endpoint (Tonearm Agent)
+
+1. Install Python 3.11+ on the PC, then run `agent\build_windows.bat` to build
+   `dist\TonearmAgent.exe` (or run `python tonearm_agent.py` directly).
+2. `TonearmAgent.exe --list` shows output devices. Pick your DAC's WASAPI entry.
+3. `TonearmAgent.exe --server SERVER-IP:8686 --device "part of the DAC name"`.
+   Settings are remembered, so later runs need no arguments.
+4. The PC appears as a zone; the output device can be changed from the zone menu.
+
+WASAPI exclusive mode bypasses the Windows mixer: no resampling, volume or
+effects. DSD is sent as DoP, which nearly every DSD-capable USB DAC accepts;
+if yours only does native DSD over ASIO, tell me and that path can be added.
+
+## Layout
+
+```
+server/        Core (FastAPI)
+  library.py   scanning, versions/works, provenance, cover art, search
+  stream.py    decoding, gapless programs, signal paths
+  dsd.py       DSF/DSDIFF readers, DoP encoder
+  analysis.py  waveform, DR, lead-in, tuning, integrity verification
+  compare.py   version alignment: relative speed, pitch, drift
+  metadata.py  MusicBrainz, Discogs, Cover Art Archive, AcoustID
+  zones/       upnp.py (Eversolo), airplay.py (Apple TV), agent.py (Windows)
+  static/      web app
+agent/         Windows endpoint
+tests/         fixtures and local stand-ins for the metadata services
+```

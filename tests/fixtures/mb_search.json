@@ -1,0 +1,80 @@
+{
+ "created": "2026-01-01T00:00:00Z",
+ "count": 2,
+ "offset": 0,
+ "releases": [
+  {
+   "id": "506c0487-f4a6-439d-8db8-ab53026d3865",
+   "score": 100,
+   "title": "Trio 64",
+   "status": "Official",
+   "date": "2012-07-25",
+   "country": "JP",
+   "barcode": "4988005717696",
+   "track-count": 8,
+   "artist-credit": [
+    {
+     "name": "Bill Evans",
+     "artist": {
+      "id": "8247a3f2",
+      "name": "Bill Evans"
+     }
+    }
+   ],
+   "release-group": {
+    "id": "2c42a245-69b2-3294-912f-0f2430904b80",
+    "primary-type": "Album"
+   },
+   "label-info": [
+    {
+     "catalog-number": "UCGU-9041",
+     "label": {
+      "name": "Verve"
+     }
+    }
+   ],
+   "media": [
+    {
+     "format": "SHM-SACD",
+     "track-count": 8
+    }
+   ]
+  },
+  {
+   "id": "aaaa0000-0000-0000-0000-000000000001",
+   "score": 87,
+   "title": "Trio 64",
+   "status": "Official",
+   "date": "1964",
+   "country": "US",
+   "track-count": 8,
+   "artist-credit": [
+    {
+     "name": "Bill Evans",
+     "artist": {
+      "id": "8247a3f2",
+      "name": "Bill Evans"
+     }
+    }
+   ],
+   "release-group": {
+    "id": "2c42a245-69b2-3294-912f-0f2430904b80",
+    "primary-type": "Album"
+   },
+   "label-info": [
+    {
+     "catalog-number": "V6-8578",
+     "label": {
+      "name": "Verve"
+     }
+    }
+   ],
+   "media": [
+    {
+     "format": "12\" Vinyl",
+     "track-count": 8
+    }
+   ]
+  }
+ ]
+}

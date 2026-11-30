@@ -1,0 +1,144 @@
+{
+ "id": 7955138,
+ "year": 0,
+ "uri": "https://www.discogs.com/release/7955138-Bill-Evans-Trio-64-Plus",
+ "master_id": 68362,
+ "title": "Trio 64 Plus",
+ "country": "Spain",
+ "artists": [
+  {
+   "name": "Bill Evans",
+   "anv": "",
+   "join": "",
+   "id": 252310
+  }
+ ],
+ "labels": [
+  {
+   "name": "Verve Records",
+   "catno": "840 837-2",
+   "entity_type_name": "Label",
+   "id": 5041
+  }
+ ],
+ "companies": [
+  {
+   "name": "PolyGram Records, Inc.",
+   "catno": "",
+   "entity_type_name": "Phonographic Copyright (p)"
+  },
+  {
+   "name": "Tecval Memories SA",
+   "catno": "",
+   "entity_type_name": "Manufactured By"
+  }
+ ],
+ "formats": [
+  {
+   "name": "CD",
+   "qty": "1",
+   "descriptions": [
+    "Compilation"
+   ]
+  }
+ ],
+ "notes": "Tracks 1 to 8 are coming from [m68362] and tracks 9 to 14 from [m259137]\n\u2117 1-8: 1964; 9-14: 1966",
+ "identifiers": [
+  {
+   "type": "Matrix / Runout",
+   "value": "TECVAL 01 JAZZ 10126 CD 6 3"
+  },
+  {
+   "type": "Rights Society",
+   "value": "BIEM SGAE"
+  }
+ ],
+ "tracklist": [
+  {
+   "position": "1",
+   "type_": "track",
+   "title": "Little Lulu\t\t",
+   "duration": "3:52"
+  },
+  {
+   "position": "2",
+   "type_": "track",
+   "title": "A Sleeping Bee",
+   "duration": "5:29"
+  },
+  {
+   "position": "3",
+   "type_": "track",
+   "title": "Always\t",
+   "duration": "4:02"
+  },
+  {
+   "position": "4",
+   "type_": "track",
+   "title": "Santa Claus Is Coming To Town",
+   "duration": "4:23"
+  },
+  {
+   "position": "5",
+   "type_": "track",
+   "title": "I'll See You Again",
+   "duration": "3:54"
+  },
+  {
+   "position": "6",
+   "type_": "track",
+   "title": "For Heaven's Sake",
+   "duration": "4:25"
+  },
+  {
+   "position": "7",
+   "type_": "track",
+   "title": "Dancing In The Dark",
+   "duration": "4:35"
+  },
+  {
+   "position": "8",
+   "type_": "track",
+   "title": "Everything Happens To Me",
+   "duration": "4:38"
+  }
+ ],
+ "extraartists": [
+  {
+   "name": "Gary Peacock",
+   "role": "Bass",
+   "tracks": "1 to 8"
+  },
+  {
+   "name": "Paul Motian",
+   "role": "Drums",
+   "tracks": "1 to 8"
+  },
+  {
+   "name": "Bill Evans",
+   "role": "Piano",
+   "tracks": ""
+  },
+  {
+   "name": "Creed Taylor",
+   "role": "Producer",
+   "tracks": ""
+  }
+ ],
+ "images": [
+  {
+   "type": "primary",
+   "uri": "https://i.discogs.com/primary.jpeg",
+   "uri150": "https://i.discogs.com/primary150.jpeg",
+   "width": 600,
+   "height": 598
+  },
+  {
+   "type": "secondary",
+   "uri": "https://i.discogs.com/secondary.jpeg",
+   "uri150": "https://i.discogs.com/secondary150.jpeg",
+   "width": 600,
+   "height": 489
+  }
+ ]
+}

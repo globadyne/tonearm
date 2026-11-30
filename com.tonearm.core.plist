@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- macOS: start Tonearm at login.
+     Edit the two paths, copy to ~/Library/LaunchAgents/, then:
+     launchctl load ~/Library/LaunchAgents/com.tonearm.core.plist -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.tonearm.core</string>
+  <key>ProgramArguments</key><array>
+    <string>/Users/YOU/Tonearm/venv/bin/python</string><string>-m</string><string>server.main</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/YOU/Tonearm</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>

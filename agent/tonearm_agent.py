@@ -1,0 +1,495 @@
+"""Tonearm Agent: bit-perfect endpoint for Windows (also runs on macOS/Linux).
+
+Plays what Tonearm Core streams to it through WASAPI in exclusive mode, which
+bypasses the Windows mixer: no resampling, no volume, no effects. DSD arrives
+as DoP and reaches the DAC untouched, so a DoP-capable DAC plays it natively.
+
+    tonearm_agent.exe --server 192.168.1.20:8686 --device "Holo"
+    tonearm_agent.exe --list            (show output devices)
+
+Gapless: consecutive tracks in the same format are played from one open
+device stream with no gap. A format change reopens the device.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import collections
+import json
+import logging
+import os
+import platform
+import socket
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+import numpy as np
+
+log = logging.getLogger("tonearm-agent")
+VERSION = "1.0"
+
+DOP_SILENCE = 0x69
+
+
+def config_path() -> Path:
+    base = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "TonearmAgent"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "agent.json"
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(config_path().read_text())
+    except Exception:
+        return {}
+
+
+def save_config(cfg: dict):
+    config_path().write_text(json.dumps(cfg, indent=2))
+
+
+# ---------------------------------------------------------------- output backends
+class Output:
+    """Opens a device for one exact format; pulls audio from a Player."""
+
+    def open(self, fmt: dict, pull):
+        raise NotImplementedError
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class SoundDeviceOutput(Output):
+    def __init__(self, device):
+        import sounddevice as sd
+        self.sd = sd
+        self.device = device
+        self.stream = None
+        self.dtype = None
+
+    @staticmethod
+    def list_devices():
+        import sounddevice as sd
+        apis = sd.query_hostapis()
+        out = []
+        for i, d in enumerate(sd.query_devices()):
+            if d["max_output_channels"] <= 0:
+                continue
+            api = apis[d["hostapi"]]["name"]
+            if platform.system() == "Windows" and "WASAPI" not in api and "ASIO" not in api:
+                continue
+            out.append({"id": str(i), "name": f"{d['name']} ({api})", "api": api,
+                        "channels": d["max_output_channels"],
+                        "default_rate": d["default_samplerate"]})
+        return out
+
+    def _extra(self):
+        info = self.sd.query_devices(self.device)
+        api = self.sd.query_hostapis(info["hostapi"])["name"]
+        if "WASAPI" in api:
+            return self.sd.WasapiSettings(exclusive=True)
+        return None
+
+    def open(self, fmt: dict, pull):
+        """Try container formats that carry the samples unchanged."""
+        self.close()
+        rate, ch = fmt["rate"], fmt["channels"]
+        if fmt["sample_fmt"] == "s16le" and fmt["kind"] == "pcm":
+            candidates = ["int16", "int32", "int24"]
+        else:
+            candidates = ["int32", "int24"]
+        last = None
+        for dtype in candidates:
+            try:
+                self.stream = self.sd.RawOutputStream(
+                    samplerate=rate, channels=ch, dtype=dtype, device=int(self.device),
+                    extra_settings=self._extra(), latency="high",
+                    callback=lambda out, frames, t, status: pull(out, frames))
+                self.dtype = dtype
+                log.info("device open: %s Hz, %s ch, %s (exclusive)", rate, ch, dtype)
+                return dtype
+            except Exception as e:
+                last = e
+        raise RuntimeError(f"device refused {rate} Hz / {ch} ch: {last}")
+
+    def start(self):
+        if self.stream:
+            self.stream.start()
+
+    def stop(self):
+        if self.stream:
+            self.stream.stop()
+
+    def close(self):
+        if self.stream:
+            try:
+                self.stream.close()
+            except Exception:
+                pass
+            self.stream = None
+
+
+class NullOutput(Output):
+    """Real-time paced sink, for testing without a DAC."""
+
+    def __init__(self):
+        self.thread = None
+        self.running = False
+        self.closed = True
+        self.dtype = "int32"
+
+    @staticmethod
+    def list_devices():
+        return [{"id": "null", "name": "Null output (test)", "api": "null", "channels": 8}]
+
+    def open(self, fmt, pull):
+        self.close()
+        self.fmt, self.pull = fmt, pull
+        self.dtype = "int16" if fmt["sample_fmt"] == "s16le" and fmt["kind"] == "pcm" else "int32"
+        self.closed = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        return self.dtype
+
+    def _run(self):
+        period = 1024
+        width = 2 if self.dtype == "int16" else 4
+        buf = bytearray(period * self.fmt["channels"] * width)
+        t_next = time.monotonic()
+        while not self.closed:
+            if self.running:
+                self.pull(memoryview(buf), period)
+                t_next += period / self.fmt["rate"]
+                time.sleep(max(0, t_next - time.monotonic()))
+            else:
+                time.sleep(0.01)
+                t_next = time.monotonic()
+
+    def start(self):
+        self.running = True
+
+    def stop(self):
+        self.running = False
+
+    def close(self):
+        self.closed = True
+        self.running = False
+        if self.thread:
+            self.thread.join(timeout=1)
+            self.thread = None
+
+
+# ---------------------------------------------------------------- player
+class Player:
+    """Buffers segments and feeds the output callback, tracking position exactly."""
+
+    def __init__(self, output: Output):
+        self.output = output
+        self.lock = threading.Lock()
+        self.items: collections.deque = collections.deque()   # (session, seg, fmt, bytes)
+        self.session = 0
+        self.cur_fmt = None          # format the device is open with
+        self.dev_dtype = None
+        self.playing_seg = None
+        self.seg_frames = 0
+        self.played = 0.0            # seconds played this session
+        self.buffered = 0.0
+        self.paused = False
+        self.state = "idle"
+        self.eos = False
+        self.need_reopen = threading.Event()
+        self.error = None
+        self._dop_phase = 0
+        self._partial = b""
+        self.started = False
+        self.idle_since = None
+
+    def _start(self):
+        if not self.started and not self.paused:
+            self.output.start()
+            self.started = True
+
+    def _stop(self):
+        if self.started:
+            self.output.stop()
+            self.started = False
+
+    def pause(self):
+        self.paused = True
+        self._stop()
+
+    def resume(self):
+        self.paused = False
+        self._start()
+
+    def close_device(self):
+        self._stop()
+        self.output.close()
+        self.cur_fmt = self.dev_dtype = None
+
+    # called from network thread
+    def flush(self, session):
+        with self.lock:
+            self.session = session
+            self.items.clear()
+            self.playing_seg = None
+            self.seg_frames = 0
+            self.played = self.buffered = 0.0
+            self.eos = False
+            self.state = "idle"
+            self._partial = b""
+        self._stop()
+
+    def add(self, session, seg, fmt, data):
+        with self.lock:
+            if session != self.session:
+                return
+            self.items.append((seg, fmt, data))
+            self.buffered += len(data) / (fmt["rate"] * fmt["channels"] * (2 if fmt["sample_fmt"] == "s16le" else 4))
+        if self.cur_fmt is None or (not self._fmt_eq(self.cur_fmt, fmt) and self._draining_to(fmt)):
+            self.need_reopen.set()
+
+    def _draining_to(self, fmt):
+        with self.lock:
+            return bool(self.items) and self._fmt_eq(self.items[0][1], fmt)
+
+    @staticmethod
+    def _fmt_eq(a, b):
+        return a and b and all(a[k] == b[k] for k in ("kind", "rate", "channels", "sample_fmt"))
+
+    def end_of_stream(self, session):
+        with self.lock:
+            if session == self.session:
+                self.eos = True
+
+    # device thread
+    def ensure_device(self):
+        """Open/reopen the device when the next audio needs a different format."""
+        with self.lock:
+            nxt = self.items[0][1] if self.items else None
+        if nxt is None:
+            # release the DAC after 30 s with nothing to play
+            if self.cur_fmt and self.state in ("ended", "idle"):
+                self.idle_since = self.idle_since or time.monotonic()
+                if time.monotonic() - self.idle_since > 30:
+                    self.close_device()
+            return
+        self.idle_since = None
+        if self._fmt_eq(nxt, self.cur_fmt) and self.dev_dtype:
+            self._start()
+            return
+        self._stop()
+        try:
+            self.dev_dtype = self.output.open(nxt, self.pull)
+            self.cur_fmt = nxt
+            self.error = None
+            self._dop_phase = 0
+            self._start()
+        except Exception as e:
+            self.error = str(e)
+            self.state = "format_error"
+            log.error("%s", e)
+            with self.lock:   # drop the unplayable segment
+                seg = self.items[0][0]
+                while self.items and self.items[0][0] == seg:
+                    self.items.popleft()
+
+    def _convert(self, data: bytes, fmt) -> bytes:
+        """Repack into the device container. Only zero-padding: samples unchanged."""
+        src16 = fmt["sample_fmt"] == "s16le"
+        dt = self.dev_dtype
+        if src16 and dt == "int16":
+            return data
+        if src16:
+            s = np.frombuffer(data, "<i2").astype("<i4") << 16
+        else:
+            s = np.frombuffer(data, "<i4")
+        if dt == "int32":
+            return s.astype("<i4").tobytes()
+        # int24: top three bytes of the left-justified 32-bit sample
+        return s.view(np.uint8).reshape(-1, 4)[:, 1:].tobytes()
+
+    def _silence(self, nbytes: int) -> bytes:
+        fmt = self.cur_fmt
+        if fmt and fmt["kind"] == "dop":
+            width = {"int32": 4, "int24": 3}.get(self.dev_dtype, 4)
+            frames = nbytes // (width * fmt["channels"])
+            m = np.where((np.arange(frames) + self._dop_phase) % 2 == 0, 0x05, 0xFA).astype(np.uint32)
+            self._dop_phase = (self._dop_phase + frames) % 2
+            s = ((m << 16) | (DOP_SILENCE << 8) | DOP_SILENCE) << 8
+            s = np.repeat(s[:, None], fmt["channels"], axis=1).astype("<u4")
+            b = s.tobytes() if width == 4 else s.view(np.uint8).reshape(-1, 4)[:, 1:].tobytes()
+            return b[:nbytes].ljust(nbytes, b"\x00")
+        return b"\x00" * nbytes
+
+    def pull(self, out, frames):
+        """Audio callback: fill `out` from the queue; never block."""
+        need = len(out)
+        written = 0
+        fmt = self.cur_fmt
+        with self.lock:
+            out_width = {"int16": 2, "int24": 3, "int32": 4}[self.dev_dtype or "int32"]
+            frame_out = out_width * (fmt["channels"] if fmt else 2)
+            while written < need and self.items:
+                seg, ifmt, data = self.items[0]
+                if not self._fmt_eq(ifmt, fmt):
+                    break   # next segment needs a device reopen
+                in_frame = ifmt["channels"] * (2 if ifmt["sample_fmt"] == "s16le" else 4)
+                take_frames = min((need - written) // frame_out, len(data) // in_frame)
+                if take_frames <= 0:
+                    break
+                chunk = data[: take_frames * in_frame]
+                rest = data[take_frames * in_frame:]
+                conv = self._convert(chunk, ifmt)
+                out[written: written + len(conv)] = conv
+                written += len(conv)
+                if self.playing_seg != seg:
+                    self.playing_seg, self.seg_frames = seg, 0
+                self.seg_frames += take_frames
+                secs = take_frames / ifmt["rate"]
+                self.played += secs
+                self.buffered = max(0.0, self.buffered - secs)
+                if ifmt["kind"] == "dop":
+                    self._dop_phase = (self._dop_phase + take_frames) % 2
+                if rest:
+                    self.items[0] = (seg, ifmt, rest)
+                else:
+                    self.items.popleft()
+            if written < need:
+                out[written:need] = self._silence(need - written)
+                if not self.items:
+                    self.state = "ended" if self.eos else ("buffering" if self.playing_seg else "idle")
+                else:
+                    self.need_reopen.set()
+            else:
+                self.state = "playing"
+
+    def status(self):
+        with self.lock:
+            st = "paused" if self.paused and self.playing_seg else self.state
+            if self.error and st != "playing":
+                st = "format_error"
+            return {"type": "status", "session": self.session, "seg": self.playing_seg,
+                    "frames": self.seg_frames, "played": round(self.played, 3),
+                    "buffered": round(self.buffered, 2), "state": st, "message": self.error}
+
+
+# ---------------------------------------------------------------- network
+async def run(args):
+    import websockets
+
+    cfg = load_config()
+    agent_id = cfg.get("agent_id") or uuid.uuid4().hex[:12]
+    cfg["agent_id"] = agent_id
+    if args.server:
+        cfg["server"] = args.server
+    if not cfg.get("server"):
+        print("Use --server HOST:PORT (e.g. --server 192.168.1.20:8686) the first time.")
+        return
+    backend = NullOutput if args.null else SoundDeviceOutput
+    devices = backend.list_devices()
+    device = args.device or cfg.get("device")
+    if device and not any(d["id"] == device for d in devices):
+        match = [d for d in devices if device.lower() in d["name"].lower()]
+        device = match[0]["id"] if match else None
+    if not device:
+        prefer = [d for d in devices if "WASAPI" in d.get("api", "")] or devices
+        device = prefer[0]["id"] if prefer else None
+    cfg["device"] = device
+    save_config(cfg)
+    name = args.name or cfg.get("name") or socket.gethostname()
+
+    player = Player(NullOutput() if args.null else SoundDeviceOutput(device))
+    stop = threading.Event()
+
+    def device_loop():
+        while not stop.is_set():
+            player.need_reopen.wait(0.05)
+            player.need_reopen.clear()
+            try:
+                player.ensure_device()
+            except Exception:
+                log.exception("device error")
+    threading.Thread(target=device_loop, daemon=True).start()
+
+    url = f"ws://{cfg['server']}/ws/agent"
+    while True:
+        try:
+            async with websockets.connect(url, max_size=None, ping_interval=20) as ws:
+                log.info("connected to %s as '%s'", cfg["server"], name)
+                await ws.send(json.dumps({"type": "hello", "agent_id": agent_id, "name": name,
+                                          "version": VERSION, "devices": devices, "device": device}))
+                cur = {"session": 0, "seg": None, "fmt": None}
+
+                async def reporter():
+                    while True:
+                        await asyncio.sleep(0.25)
+                        await ws.send(json.dumps(player.status()))
+
+                rep = asyncio.create_task(reporter())
+                try:
+                    async for msg in ws:
+                        if isinstance(msg, bytes):
+                            if cur["fmt"] is not None:
+                                player.add(cur["session"], cur["seg"], cur["fmt"], msg)
+                            continue
+                        m = json.loads(msg)
+                        t = m.get("type")
+                        if t == "flush":
+                            cur.update(session=m["session"], seg=None, fmt=None)
+                            player.flush(m["session"])
+                        elif t == "format":
+                            cur.update(session=m["session"], seg=m["seg"], fmt=m["fmt"])
+                        elif t == "eos":
+                            player.end_of_stream(m["session"])
+                        elif t == "pause":
+                            player.pause()
+                        elif t == "resume":
+                            player.resume()
+                        elif t == "select_device":
+                            device = m["device"]
+                            cfg["device"] = device
+                            save_config(cfg)
+                            player.close_device()
+                            player.output = NullOutput() if args.null else SoundDeviceOutput(device)
+                            await ws.send(json.dumps({"type": "devices", "devices": devices, "device": device}))
+                finally:
+                    rep.cancel()
+        except Exception as e:
+            log.warning("connection lost (%s); retrying in 3 s", e)
+            player.flush(-1)
+            await asyncio.sleep(3)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Tonearm Agent - bit-perfect endpoint")
+    ap.add_argument("--server", help="Tonearm Core address, HOST:PORT")
+    ap.add_argument("--device", help="output device id or part of its name")
+    ap.add_argument("--name", help="zone name shown in Tonearm")
+    ap.add_argument("--list", action="store_true", help="list output devices and exit")
+    ap.add_argument("--null", action="store_true", help="test mode: no audio device")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    if args.list:
+        for d in (NullOutput if args.null else SoundDeviceOutput).list_devices():
+            print(f"  [{d['id']}] {d['name']}")
+        return
+    try:
+        asyncio.run(run(args))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

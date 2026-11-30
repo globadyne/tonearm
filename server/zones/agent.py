@@ -1,0 +1,186 @@
+"""Tonearm Agent endpoints (the Windows player) over WebSocket.
+
+Protocol (JSON text frames + binary audio frames, strictly ordered):
+  server -> agent
+    {"type":"flush","session":N}                    drop all audio; new session
+    {"type":"format","session":N,"seg":K,"fmt":{}}  following binary frames use fmt
+    <binary>                                         raw interleaved samples
+    {"type":"eos","session":N}                       queue finished
+    {"type":"pause"} / {"type":"resume"}
+    {"type":"select_device","device":ID}
+  agent -> server
+    {"type":"hello","agent_id","name","devices":[...],"device":ID,"version"}
+    {"type":"status","session":N,"seg":K,"frames":F,"played":S,"buffered":B,"state":...}
+    {"type":"error","message":...}
+
+The server stays a few seconds ahead of playback, using the agent's played
+seconds for flow control. Consecutive segments in the same format are played
+back to back by the agent without reopening the device: that is the gapless
+path. A format change (e.g. 44.1 -> 96 kHz, or PCM -> DoP) reopens the device,
+as every bit-perfect player must.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+
+from ..stream import Program
+from .base import Zone
+
+log = logging.getLogger("tonearm.agent")
+
+AHEAD = 8.0   # seconds sent ahead of playback (plenty of LAN bandwidth)
+
+
+class AgentZone(Zone):
+    kind = "agent"
+    native_dsd = True   # via DoP, if the DAC supports it
+
+    def __init__(self, agent_id: str, name: str, ws, library, notify):
+        super().__init__("agent:" + agent_id, name, library, notify)
+        self.ws = ws
+        self.session = 0
+        self._send_lock = asyncio.Lock()
+        self._feeder: asyncio.Task | None = None
+        self._segs: dict[int, dict] = {}     # seg -> {qi, start, rate, sp}
+        self._sent = 0.0                     # seconds sent this session
+        self._played = 0.0                   # seconds played this session (from agent)
+        self._progress = asyncio.Event()
+        self.volume = -1   # bit-perfect: volume belongs to the DAC/amplifier
+        self.devices: list[dict] = []
+        self.device: str | None = None
+
+    async def _send_json(self, obj):
+        async with self._send_lock:
+            await self.ws.send_text(json.dumps(obj))
+
+    async def _send_bytes(self, data: bytes):
+        async with self._send_lock:
+            await self.ws.send_bytes(data)
+
+    async def _cancel_feeder(self):
+        if self._feeder and not self._feeder.done():
+            self._feeder.cancel()
+            try:
+                await self._feeder
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._feeder = None
+
+    async def start(self, index: int, position: float):
+        await self._cancel_feeder()
+        if not self.track_at(index):
+            return
+        self.session += 1
+        self._segs = {}
+        self._sent = self._played = 0.0
+        self.index = index
+        self.state = "buffering"
+        self.error = None
+        self.set_position(position, playing=False)
+        await self._send_json({"type": "flush", "session": self.session})
+        self._feeder = asyncio.create_task(self._feed(Program(self.track_at, "native", index, position),
+                                                      self.session))
+        self.notify()
+
+    async def _feed(self, program: Program, session: int):
+        seg_no = 0
+        try:
+            async for seg in program.segments():
+                seg_no += 1
+                self._segs[seg_no] = {"qi": seg.index, "start": seg.start, "rate": seg.fmt.rate,
+                                      "sp": seg.path.to_dict()}
+                await self._send_json({"type": "format", "session": session, "seg": seg_no,
+                                       "fmt": seg.fmt.to_dict(), "track_id": seg.track["id"]})
+                bps = seg.fmt.rate * seg.fmt.frame_bytes
+                async for chunk in seg.chunks:
+                    await self._send_bytes(chunk)
+                    self._sent += len(chunk) / bps
+                    while self._sent - self._played > AHEAD and self.session == session:
+                        self._progress.clear()
+                        try:
+                            await asyncio.wait_for(self._progress.wait(), 1.0)
+                        except asyncio.TimeoutError:
+                            pass
+            await self._send_json({"type": "eos", "session": session})
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("%s: feed failed: %s", self.name, e)
+            self.error = str(e)
+            self.notify()
+
+    async def on_message(self, msg: dict):
+        t = msg.get("type")
+        if t == "status":
+            if msg.get("session") != self.session:
+                return
+            self._played = float(msg.get("played") or 0)
+            self._progress.set()
+            seg = self._segs.get(msg.get("seg"))
+            state = msg.get("state")
+            prev = (self.index, self.state)
+            if seg:
+                self.index = seg["qi"]
+                self.signal_path = dict(seg["sp"], output=seg["sp"]["output"] + f" · {self.device_name()}")
+                pos = seg["start"] + (msg.get("frames") or 0) / seg["rate"]
+                if state == "playing":
+                    self.state = "playing"
+                    self.set_position(pos, playing=True)
+                elif state == "paused":
+                    self.state = "paused"
+                    self.set_position(pos, playing=False)
+            if state == "ended":
+                self.state = "stopped"
+                self.set_position(0, playing=False)
+            if state == "format_error":
+                self.error = msg.get("message") or "device rejected format"
+            if (self.index, self.state) != prev or state in ("ended", "format_error"):
+                self.notify()
+        elif t == "devices":
+            self.devices = msg.get("devices") or []
+            self.device = msg.get("device")
+            self.details = {"devices": self.devices, "device": self.device}
+            self.notify()
+        elif t == "error":
+            self.error = msg.get("message")
+            self.notify()
+
+    def device_name(self) -> str:
+        for d in self.devices:
+            if d.get("id") == self.device:
+                return d.get("name", "")
+        return ""
+
+    async def pause(self):
+        await self._send_json({"type": "pause"})
+        self.state = "paused"
+        self.set_position(self.current_position(), playing=False)
+        self.notify()
+
+    async def resume(self):
+        await self._send_json({"type": "resume"})
+        self.state = "playing"
+        self.set_position(self.position, playing=True)
+        self.notify()
+
+    async def stop(self):
+        await self._cancel_feeder()
+        self.session += 1
+        try:
+            await self._send_json({"type": "flush", "session": self.session})
+        except Exception:
+            pass
+        self.state = "stopped"
+        self.set_position(0, playing=False)
+        self.notify()
+
+    async def select_device(self, device: str):
+        await self._send_json({"type": "select_device", "device": device})
+        if self.state in ("playing", "paused"):
+            await self.start(self.index, self.current_position())
+
+    async def close(self):
+        await self._cancel_feeder()
+        self.online = False

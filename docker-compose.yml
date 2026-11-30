@@ -1,0 +1,22 @@
+services:
+  tonearm:
+    build: .
+    container_name: tonearm
+    restart: unless-stopped
+    # Host networking is required: DLNA discovery (SSDP) and AirPlay discovery
+    # (mDNS) use multicast, which doesn't cross Docker's bridge network.
+    network_mode: host
+    environment:
+      # Several music folders: separate with ":" (they may live on different shares)
+      TONEARM_MUSIC: /music
+      TONEARM_DATA: /data
+      TONEARM_PORT: "8686"
+      # Address your endpoints use to reach this server; leave empty to auto-detect.
+      TONEARM_HOST: ""
+      # Add a renderer by hand if discovery can't see it (comma-separated URLs):
+      # TONEARM_RENDERERS: "http://192.168.1.50:49152/description.xml"
+      TONEARM_RESCAN: "3600"
+    volumes:
+      # Read-only: Tonearm never writes to your music.
+      - /path/to/your/music:/music:ro
+      - ./data:/data

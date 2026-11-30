@@ -1,0 +1,1023 @@
+"use strict";
+/* Tonearm web app: library, versions, provenance, zones and transport. */
+
+const $ = (s, el = document) => el.querySelector(s);
+const view = $("#view");
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+
+const S = {
+  zones: {}, zoneId: store.get("zone", null), stats: null, media: [],
+  peaks: new Map(), verify: {}, lib: store.get("lib", { fmt: "", sort: "artist", group: false }),
+};
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts, headers: { "Content-Type": "application/json" },
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+  });
+  if (!res.ok) throw new Error((await res.text()) || res.statusText);
+  return res.json();
+}
+
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+const pl = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+const time = (s) => {
+  if (s == null || isNaN(s)) return "–";
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${x}` : `${m}:${x}`;
+};
+const fmtClass = (f) => !f ? "" : f.startsWith("DS") ? "dsd" : /MP3|AAC|Vorbis|Opus/.test(f) ? "lossy" : /16\/(44\.1|48)$/.test(f) ? "" : "hires";
+const fmtChip = (f) => f ? `<span class="fmt ${fmtClass(f)}">${esc(f)}</span>` : "";
+const art = (id, size = "s", v = "") => `/art/${encodeURIComponent(id)}?size=${size}${v ? `&v=${v}` : ""}`;
+const cover = (a, size = "s", cls = "cover") => a.has_art
+  ? `<img class="${cls}" src="${art(a.id || a.album_id, size, a.art_v)}" alt="" loading="lazy">`
+  : `<div class="${cls} blank" aria-hidden="true">${esc((a.title || a.album || "?").trim()[0] || "?")}</div>`;
+const lineageHTML = (steps) => {
+  const s = (steps || []).filter((x) => x && x.medium);
+  if (!s.length) return "";
+  return `<div class="lineage" aria-label="Lineage">${s.map((x, i) =>
+    `${i ? '<span class="arr" aria-hidden="true">→</span>' : ""}<span class="step">${esc(x.medium)}${x.equipment ? `<small>${esc(x.equipment)}</small>` : ""}</span>`).join("")}</div>`;
+};
+
+/* ---------------- zones & transport ---------------- */
+const zone = () => S.zones[S.zoneId] || null;
+
+function zoneIcon(kind) { return kind === "airplay" ? "i-tv" : kind === "agent" ? "i-pc" : "i-speaker"; }
+
+function renderZoneButton() {
+  const z = zone();
+  $("#zone-name").textContent = z ? z.name : Object.keys(S.zones).length ? "Choose zone" : "No zones";
+  $("#zone-btn use").setAttribute("href", "#" + zoneIcon(z?.kind));
+}
+
+function openZones(reason) {
+  const zs = Object.values(S.zones);
+  const sheet = $("#sheet");
+  sheet.innerHTML = `<h2 style="margin-top:0">Play to</h2>
+    ${reason ? `<p class="muted">${esc(reason)}</p>` : ""}
+    ${zs.length ? zs.map((z) => `
+      <button class="zone" role="radio" aria-checked="${z.id === S.zoneId}" data-zone="${esc(z.id)}">
+        <svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg>
+        <span>${esc(z.name)}<small>${zoneSubtitle(z)}</small></span>
+        <span class="faint">${z.state === "playing" ? "Playing" : ""}</span>
+      </button>`).join("")
+    : `<div class="empty" style="padding:12px 0"><p>Zones appear here automatically: DLNA renderers like the Eversolo and Apple TVs are found on your network, and Windows PCs show up once Tonearm Agent is running on them.</p></div>`}
+    <div id="zone-extra"></div>`;
+  const z = zone();
+  if (z && z.kind === "agent" && z.details?.devices?.length) {
+    $("#zone-extra").innerHTML = `<label class="field" style="margin-top:12px">Output device on ${esc(z.name)}
+      <select id="agent-dev">${z.details.devices.map((d) => `<option value="${esc(d.id)}" ${d.id === z.details.device ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select></label>`;
+    $("#agent-dev").onchange = (e) => control("device", e.target.value);
+  }
+  if (z && z.volume != null && z.volume >= 0) {
+    $("#zone-extra").insertAdjacentHTML("beforeend", `<div class="field" style="margin-top:14px">Volume on ${esc(z.name)}<div class="volbox" id="sheet-vol"></div></div>`);
+    renderVolume($("#sheet-vol"), z);
+  }
+  sheet.querySelectorAll("[data-zone]").forEach((b) => b.onclick = () => {
+    S.zoneId = b.dataset.zone; store.set("zone", S.zoneId);
+    renderZoneButton(); renderTransport(); closeZones(); route();
+  });
+  $("#sheet-bg").classList.add("open"); sheet.classList.add("open");
+  (sheet.querySelector('[aria-checked="true"]') || sheet.querySelector("button"))?.focus();
+}
+function closeZones() { $("#sheet-bg").classList.remove("open"); $("#sheet").classList.remove("open", "wide"); }
+$("#sheet-bg").onclick = closeZones;
+$("#zone-btn").onclick = () => openZones();
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeZones(); });
+
+function zoneSubtitle(z) {
+  const parts = [];
+  if (!z.online) return `<span class="off">Offline</span>`;
+  if (z.kind === "upnp") parts.push(z.details?.model || "DLNA renderer", z.native_dsd ? "native DSD" : "PCM only", z.details?.gapless === false ? "gaps between tracks" : "gapless");
+  if (z.kind === "airplay") parts.push("AirPlay, up to 16/44.1");
+  if (z.kind === "agent") parts.push("Tonearm Agent", "bit-perfect, DSD via DoP");
+  if (z.details?.external) parts.push("in use by another app");
+  return esc(parts.join(", "));
+}
+
+async function needZone() {
+  if (zone()) return true;
+  openZones("Choose where to play first.");
+  return false;
+}
+
+async function play(body) {
+  if (!(await needZone())) return;
+  try { await api(`/api/zones/${encodeURIComponent(S.zoneId)}/play`, { method: "POST", body }); }
+  catch (e) { toast(`Couldn't start playback: ${e.message}`); }
+}
+async function control(action, value) {
+  if (!zone()) return;
+  try { await api(`/api/zones/${encodeURIComponent(S.zoneId)}/control`, { method: "POST", body: { action, value } }); }
+  catch (e) { toast(e.message); }
+}
+async function queueOp(body) {
+  if (!(await needZone())) return;
+  await api(`/api/zones/${encodeURIComponent(S.zoneId)}/queue`, { method: "POST", body });
+}
+
+$("#b-play").onclick = () => control("toggle");
+$("#b-prev").onclick = () => control("previous");
+$("#b-next").onclick = () => control("next");
+
+async function peaksFor(trackId) {
+  if (!trackId) return null;
+  if (S.peaks.has(trackId)) return S.peaks.get(trackId);
+  S.peaks.set(trackId, null);
+  try {
+    const { peaks } = await api(`/api/track/${trackId}/peaks`);
+    if (peaks) S.peaks.set(trackId, peaks); else S.peaks.delete(trackId);
+    return peaks;
+  } catch { S.peaks.delete(trackId); return null; }
+}
+
+function cssVar(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
+
+/* The waveform is the scrubber: played part in amber, the rest muted. */
+function drawWave(canvas, peaks, progress) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return;
+  if (canvas.width !== Math.round(w * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const bar = h > 60 ? 3 : 2, gap = 1, n = Math.floor(w / (bar + gap));
+  const played = cssVar("--amber"), rest = cssVar("--wave-bg");
+  const mid = h / 2;
+  for (let i = 0; i < n; i++) {
+    let v = 0.06;
+    if (peaks && peaks.length) {
+      const a = Math.floor((i / n) * peaks.length), b = Math.max(a + 1, Math.floor(((i + 1) / n) * peaks.length));
+      let m = 0; for (let j = a; j < b; j++) m = Math.max(m, peaks[j]);
+      v = Math.max(0.04, m / 255);
+    }
+    const bh = Math.max(1, v * (h - 2));
+    ctx.fillStyle = (i + 0.5) / n <= progress ? played : rest;
+    ctx.fillRect(i * (bar + gap), mid - bh / 2, bar, bh);
+  }
+}
+
+function bindScrub(canvas, getDur) {
+  const seek = (clientX) => {
+    const r = canvas.getBoundingClientRect(), d = getDur();
+    if (!d || !zone()) return;
+    control("seek", Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * d);
+  };
+  canvas.addEventListener("pointerup", (e) => seek(e.clientX));
+  canvas.addEventListener("keydown", (e) => {
+    const z = zone(); if (!z) return;
+    if (e.key === "ArrowRight") control("seek", z.position + 10);
+    if (e.key === "ArrowLeft") control("seek", Math.max(0, z.position - 10));
+  });
+}
+bindScrub($("#t-wave"), () => zone()?.now_playing?.duration);
+
+let lastWaveTrack = null;
+async function renderTransport() {
+  const z = zone(), t = z?.now_playing;
+  $("#t-title").textContent = t ? t.title : z ? "Nothing playing" : "No zone selected";
+  $("#t-artist").textContent = t ? `${t.artist} — ${t.album}` : z ? z.name : "Tap the speaker icon to choose a zone";
+  const img = $("#t-art");
+  if (t?.album_id) { img.src = art(t.album_id); img.style.visibility = ""; img.onerror = () => img.style.visibility = "hidden"; }
+  else img.removeAttribute("src");
+  const playing = z?.state === "playing" || z?.state === "buffering";
+  $("#b-play use").setAttribute("href", playing ? "#i-pause" : "#i-play");
+  $("#b-play").setAttribute("aria-label", playing ? "Pause" : "Play");
+  const sp = z?.signal_path;
+  $("#t-q").innerHTML = sp ? `<span class="lamp ${esc(sp.quality)}"></span>${esc(qualityLabel(sp.quality))}` : "";
+  renderVolume($("#t-vol"), z);
+  renderPosition();
+  if (t && t.id !== lastWaveTrack) { lastWaveTrack = t.id; await peaksFor(t.id); renderPosition(); }
+}
+const qualityLabel = (q) => ({ "bit-perfect": "Bit-perfect", lossless: "Lossless", converted: "Converted" }[q] || "");
+
+function renderPosition() {
+  const z = zone(), t = z?.now_playing;
+  const pos = z ? z.position : 0, dur = t?.duration || 0;
+  $("#t-pos").textContent = time(pos);
+  $("#t-dur").textContent = time(dur);
+  const c = $("#t-wave");
+  c.setAttribute("aria-valuenow", Math.round(pos)); c.setAttribute("aria-valuemax", Math.round(dur));
+  drawWave(c, t ? S.peaks.get(t.id) : null, dur ? pos / dur : 0);
+  const big = $("#np-wave");
+  if (big) drawWave(big, t ? S.peaks.get(t.id) : null, dur ? pos / dur : 0);
+  const npPos = $("#np-pos"); if (npPos) npPos.textContent = `${time(pos)} / ${time(dur)}`;
+}
+// smooth local clock between server position updates
+setInterval(() => {
+  const z = zone();
+  if (z && z.state === "playing") { z.position += 0.25; renderPosition(); }
+}, 250);
+window.addEventListener("resize", renderPosition);
+
+/* Volume: shown only for zones that can control it (DLNA renderers like the
+   Eversolo, AirPlay). Agent zones are bit-perfect, so volume stays on the DAC. */
+let volDragging = false;
+function renderVolume(box, z) {
+  if (!box) return;
+  if (!z || z.volume == null || z.volume < 0) {
+    box.innerHTML = z && z.kind === "agent" ? `<span class="faint" style="font-size:13px">Volume on your DAC</span>` : "";
+    box.dataset.zone = "";
+    return;
+  }
+  if (box.dataset.zone !== z.id || !box.firstChild) {
+    box.dataset.zone = z.id;
+    box.innerHTML = `<button class="mute" aria-label="Mute" aria-pressed="false"><svg class="icon"><use href="#i-vol"/></svg></button>
+      <input type="range" class="vol" min="0" max="100" step="1" aria-label="Volume on ${esc(z.name)}"><span class="vol-n"></span>`;
+    const range = box.querySelector("input");
+    let t;
+    range.addEventListener("pointerdown", () => volDragging = true);
+    range.addEventListener("input", () => {
+      box.querySelector(".vol-n").textContent = range.value;
+      clearTimeout(t); t = setTimeout(() => control("volume", +range.value), 120);
+    });
+    range.addEventListener("change", () => { volDragging = false; control("volume", +range.value); });
+    box.querySelector(".mute").onclick = () => control("mute", !zone()?.muted);
+  }
+  const range = box.querySelector("input");
+  if (!volDragging) range.value = z.volume;
+  box.querySelector(".vol-n").textContent = z.muted ? "Muted" : z.volume;
+  const m = box.querySelector(".mute");
+  m.setAttribute("aria-pressed", z.muted ? "true" : "false");
+  m.querySelector("use").setAttribute("href", z.muted ? "#i-mute" : "#i-vol");
+  box.classList.toggle("is-muted", !!z.muted);
+}
+
+async function openArtPicker(albumId) {
+  const sheet = $("#sheet");
+  sheet.innerHTML = `<h2 style="margin-top:0">Choose cover</h2><p class="muted">Loading images from the album's folders…</p>`;
+  $("#sheet-bg").classList.add("open"); sheet.classList.add("open"); sheet.classList.add("wide");
+  const { options, chosen, current } = await api(`/api/album/${encodeURIComponent(albumId)}/art-options`);
+  const kb = (b) => b > 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`;
+  sheet.innerHTML = `<h2 style="margin-top:0">Choose cover</h2>
+    <p class="muted">Images found next to the music${options.some((o) => o.depth > 0) ? " and in its subfolders" : ""}, then any embedded artwork. Local files are preferred automatically.</p>
+    ${options.length ? `<div class="art-grid">${options.map((o) => `
+      <button class="art-opt" data-src="${esc(o.source)}" aria-pressed="${o.source === current}">
+        <img src="/api/art-preview?album_id=${encodeURIComponent(albumId)}&source=${encodeURIComponent(o.source)}" alt="" loading="lazy">
+        <span class="nm">${esc(o.name)}</span>
+        <span class="faint">${o.w}×${o.h}, ${kb(o.bytes)}${o.default ? ", automatic pick" : ""}</span>
+      </button>`).join("")}</div>`
+    : `<p>No images were found in this album's folders or tags. Add a cover image to the folder and rescan.</p>`}
+    <div class="actions">${chosen ? `<button class="btn" id="art-auto">Use automatic pick</button>` : ""}<button class="btn ghost" id="art-close">Close</button></div>`;
+  const apply = async (source) => {
+    const { art_v } = await api(`/api/album/${encodeURIComponent(albumId)}/art`, { method: "PUT", body: { source } });
+    closeZones(); toast(source ? "Cover updated" : "Back to the automatic pick");
+    view.querySelectorAll(".album-head .cover").forEach((img) => { if (img.tagName === "IMG") img.src = art(albumId, "l", art_v); });
+    if (!view.querySelector(".album-head img.cover")) route();
+  };
+  sheet.querySelectorAll(".art-opt").forEach((b) => b.onclick = () => apply(b.dataset.src));
+  $("#art-auto") && ($("#art-auto").onclick = () => apply(null));
+  $("#art-close").onclick = closeZones;
+}
+
+/* ---------------- Find release (MusicBrainz, Discogs, AcoustID) ---------------- */
+const SRC_NAME = { musicbrainz: "MusicBrainz", discogs: "Discogs", acoustid: "AcoustID" };
+let lookupState = { q: null, sources: store.get("lookup-sources", ["musicbrainz", "discogs"]) };
+
+function openSheet(html) {
+  const sheet = $("#sheet");
+  sheet.innerHTML = html;
+  sheet.classList.add("open", "wide"); $("#sheet-bg").classList.add("open");
+  sheet.scrollTop = 0;
+  return sheet;
+}
+
+async function openLookup(albumId, rerun = false) {
+  const sheet = openSheet(`<h2 style="margin-top:0">Find release</h2><p class="muted">Searching…</p>`);
+  const body = { sources: lookupState.sources };
+  if (rerun && lookupState.q) Object.assign(body, lookupState.q);
+  let res;
+  try { res = await api(`/api/album/${encodeURIComponent(albumId)}/lookup`, { method: "POST", body }); }
+  catch (e) { sheet.innerHTML = `<h2 style="margin-top:0">Find release</h2><p>${esc(e.message)}</p>`; return; }
+  lookupState.q = res.query;
+  renderLookupResults(albumId, res);
+}
+
+function renderLookupResults(albumId, res, title = "Find release") {
+  const q = lookupState.q || {};
+  const errs = Object.entries(res.errors || {});
+  const sheet = openSheet(`<h2 style="margin-top:0">${esc(title)}</h2>
+    <form id="lk-form" class="lk-form">
+      <label class="field">Catalog number<input type="text" id="lk-catno" value="${esc(q.catno)}"></label>
+      <label class="field">Barcode<input type="text" id="lk-barcode" value="${esc(q.barcode)}"></label>
+      <label class="field">Title<input type="text" id="lk-title" value="${esc(q.title)}"></label>
+      <label class="field">Artist<input type="text" id="lk-artist" value="${esc(q.artist)}"></label>
+      <div class="lk-row">
+        ${["musicbrainz", "discogs"].map((s) => `<label class="check"><input type="checkbox" data-src="${s}" ${lookupState.sources.includes(s) ? "checked" : ""}> ${SRC_NAME[s]}</label>`).join("")}
+        <button class="btn primary" type="submit">Search</button>
+        <button class="btn ghost" type="button" id="lk-audio" title="Fingerprint the first tracks and look them up on AcoustID">Identify by audio</button>
+      </div>
+    </form>
+    <p class="faint" style="font-size:13px">Catalog number or barcode finds the exact edition; if they aren't listed, Tonearm searches by title and artist.</p>
+    ${errs.map(([src, msg]) => `<p class="lk-err">${esc(SRC_NAME[src] || src)}: ${esc(msg)}${/Settings/.test(msg) ? ` <a href="#/settings" id="lk-settings">Open Settings</a>` : ""}</p>`).join("")}
+    ${res.results.length ? `<ul class="list lk-results">${res.results.map((c, i) => `
+      <li><button class="lk-cand" data-i="${i}">
+        ${c.thumb ? `<img class="thumb" src="${esc(c.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<span class="thumb lk-src">${c.source === "discogs" ? "DG" : "MB"}</span>`}
+        <span class="grow">
+          <div><b>${esc(c.title || "Untitled")}</b>${c.artist ? ` <span class="muted">${esc(c.artist)}</span>` : ""}</div>
+          <div class="faint" style="font-size:14px">${esc([c.year, c.country, [c.label, c.catno].filter(Boolean).join(" "), c.format, c.tracks ? `${c.tracks} tracks` : ""].filter(Boolean).join(", "))}</div>
+          <div class="faint" style="font-size:13px">${SRC_NAME[c.source]}${c.audio_matches ? `, matched ${c.audio_matches} track${c.audio_matches > 1 ? "s" : ""} by audio` : ""}${c.by_title ? ", found by title" : ""}</div>
+        </span>
+        <span class="lk-score ${c.score >= 80 ? "hi" : ""}">${c.score}%</span>
+      </button></li>`).join("")}</ul>`
+    : errs.length ? "" : `<p class="muted">No releases found. Try fewer words in the title, or the catalog number exactly as printed on the spine or label.</p>`}
+    <div class="actions"><button class="btn ghost" id="lk-close">Close</button></div>`);
+  $("#lk-form").onsubmit = (e) => {
+    e.preventDefault();
+    lookupState.q = { catno: $("#lk-catno").value.trim(), barcode: $("#lk-barcode").value.trim(), title: $("#lk-title").value.trim(), artist: $("#lk-artist").value.trim() };
+    lookupState.sources = [...sheet.querySelectorAll("[data-src]")].filter((x) => x.checked).map((x) => x.dataset.src);
+    store.set("lookup-sources", lookupState.sources);
+    openLookup(albumId, true);
+  };
+  $("#lk-audio").onclick = async () => {
+    openSheet(`<h2 style="margin-top:0">Identify by audio</h2><p class="muted">Fingerprinting the first tracks and asking AcoustID. This takes a few seconds per track…</p>`);
+    const r = await api(`/api/album/${encodeURIComponent(albumId)}/identify`, { method: "POST" });
+    renderLookupResults(albumId, r, "Identify by audio");
+  };
+  $("#lk-close").onclick = closeZones;
+  $("#lk-settings") && ($("#lk-settings").onclick = closeZones);
+  sheet.querySelectorAll(".lk-cand").forEach((b) => b.onclick = () => openRelease(albumId, res.results[+b.dataset.i], res));
+}
+
+async function openRelease(albumId, cand, back) {
+  const sheet = openSheet(`<h2 style="margin-top:0">${esc(cand.title || "Release")}</h2><p class="muted">Loading from ${SRC_NAME[cand.source]}…</p>`);
+  let d;
+  try { d = await api(`/api/album/${encodeURIComponent(albumId)}/lookup/${cand.source}/${encodeURIComponent(cand.id)}`); }
+  catch (e) { sheet.innerHTML += `<p class="lk-err">${esc(e.message)}</p>`; return; }
+  const r = d.release;
+  const sug = d.suggestions;
+  const strong = (cand.score ?? 0) >= 80;   // only pre-tick fields for a confident match
+  const timings = d.timings.filter((t) => t.printed || t.file);
+  const credits = (r.credits || []).filter((c) => c.name);
+  openSheet(`<button class="btn ghost" id="rl-back">Back to results</button>
+    <h2 style="margin:12px 0 2px">${esc(r.title)}</h2>
+    <div class="muted">${esc([r.artist, r.year || r.released, r.country].filter(Boolean).join(", "))}</div>
+    <div class="faint" style="font-size:14px;margin:4px 0 10px">${esc(r.format || "")}${r.url ? ` <a href="${esc(r.url)}" target="_blank" rel="noopener">View on ${SRC_NAME[r.source]}</a>` : ""}</div>
+
+    <h3>Provenance</h3>
+    <p class="faint" style="font-size:14px">Pick what to copy into this version's provenance. Your files are not changed.</p>
+    ${strong ? "" : `<p class="lk-err" style="color:var(--muted)">This is a ${cand.score ?? "low"}% match, so nothing is ticked: check it's the same edition before applying anything.</p>`}
+    <table class="lk-table"><thead><tr><th></th><th>Field</th><th>Now</th><th>${SRC_NAME[r.source]}</th></tr></thead><tbody>
+    ${sug.map((s, i) => `<tr class="${s.same ? "same" : ""}">
+      <td><input type="checkbox" data-field="${esc(s.field)}" id="sg${i}" ${!s.same && !s.current && strong ? "checked" : ""} ${s.same ? "disabled" : ""} aria-label="Use ${esc(s.label)}"></td>
+      <td><label for="sg${i}">${esc(s.label)}</label></td>
+      <td class="faint">${esc(s.current ?? "–")}</td>
+      <td>${s.same ? `<span class="faint">Same</span>` : esc(s.suggested)}</td></tr>`).join("")}
+    </tbody></table>
+    <label class="check" style="margin-top:10px"><input type="checkbox" id="rl-link" checked> Remember this match (groups versions by ${r.source === "musicbrainz" ? "release group" : "master release"})</label>
+    <div class="actions"><button class="btn primary" id="rl-apply">Apply</button><span class="saved" id="rl-saved" role="status"></span></div>
+
+    ${timings.length ? `<h3>Track timings</h3>
+    <p class="faint" style="font-size:14px">Printed timings beside your files. "Music" leaves out leading and trailing silence, which is usually what was printed.</p>
+    <div class="matrix-wrap"><table class="lk-table"><thead><tr><th>#</th><th>Title</th><th>Printed</th><th>Music</th><th>File</th></tr></thead><tbody>
+    ${timings.map((t) => {
+      const diff = t.printed && t.music ? t.music - t.printed : null;
+      return `<tr><td class="faint">${esc(t.position || "")}</td><td>${esc(t.title)}</td><td>${t.printed ? time(t.printed) : "–"}</td>
+        <td>${t.music ? time(t.music) : "–"}${diff != null && Math.abs(diff) >= 3 ? ` <span class="faint">(${diff > 0 ? "+" : "−"}${Math.abs(diff).toFixed(0)} s)</span>` : ""}</td>
+        <td class="faint">${t.file ? time(t.file) : "–"}</td></tr>`; }).join("")}
+    </tbody></table></div>` : ""}
+
+    ${r.images?.length ? `<h3>Cover images</h3><div class="art-grid">${r.images.map((im, i) => `
+      <div class="art-opt" style="cursor:default"><img src="${esc(im.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer">
+        <span class="nm">${esc(im.type)}</span>
+        <span style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn ghost" data-img="${i}" data-use="0">Add to covers</button><button class="btn ghost" data-img="${i}" data-use="1">Use as cover</button></span>
+      </div>`).join("")}</div>` : ""}
+
+    ${credits.length ? `<details style="margin-top:14px"><summary>Credits (${credits.length})</summary><ul class="list">${credits.map((c) =>
+      `<li><span class="grow">${esc(c.name)}<div class="faint" style="font-size:13px">${esc(c.role)}${c.tracks ? `, tracks ${esc(c.tracks)}` : ""}</div></span></li>`).join("")}</ul></details>` : ""}
+    ${r.notes ? `<details style="margin-top:8px"><summary>Release notes</summary><pre class="lk-notes">${esc(r.notes)}</pre></details>` : ""}`);
+  $("#rl-back").onclick = () => renderLookupResults(albumId, back);
+  $("#rl-apply").onclick = async () => {
+    const fields = [...$("#sheet").querySelectorAll("[data-field]")].filter((x) => x.checked).map((x) => x.dataset.field);
+    try {
+      const out = await api(`/api/album/${encodeURIComponent(albumId)}/lookup/apply`, { method: "POST", body: { source: r.source, id: r.id, fields, link: $("#rl-link").checked } });
+      $("#rl-saved").textContent = `Applied ${fields.length} field${fields.length === 1 ? "" : "s"}${$("#rl-link").checked ? " and remembered the match" : ""}`;
+      toast("Provenance updated");
+      if (location.hash.startsWith(`#/album/${albumId}`)) setTimeout(() => { closeZones(); route(); }, 900);
+    } catch (e) { $("#rl-saved").textContent = `Not applied: ${e.message}`; }
+  };
+  $("#sheet").querySelectorAll("[data-img]").forEach((b) => b.onclick = async () => {
+    const im = r.images[+b.dataset.img];
+    b.disabled = true; b.textContent = "Downloading…";
+    try {
+      await api(`/api/album/${encodeURIComponent(albumId)}/lookup/image`, { method: "POST", body: { url: im.url, label: `${SRC_NAME[r.source]} ${im.type}`, use: b.dataset.use === "1" } });
+      b.textContent = b.dataset.use === "1" ? "Now the cover" : "Added to covers";
+      toast(b.dataset.use === "1" ? "Cover updated" : "Added to the cover picker");
+    } catch (e) { b.textContent = "Couldn't download"; toast(e.message); }
+  });
+}
+
+/* ---------------- live updates ---------------- */
+function connect() {
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.type === "zones") {
+      S.zones = Object.fromEntries(m.zones.map((z) => [z.id, z]));
+      if (!S.zoneId && m.zones.length === 1) { S.zoneId = m.zones[0].id; store.set("zone", S.zoneId); }
+      renderZoneButton(); renderTransport();
+      if (/^#\/(now|queue)/.test(location.hash)) refreshLive();   // page may have rendered before zones arrived
+    } else if (m.type === "zone") {
+      const prev = S.zones[m.zone.id];
+      S.zones[m.zone.id] = m.zone;
+      if (m.zone.id === S.zoneId) {
+        renderZoneButton(); renderTransport();
+        renderVolume($("#np-vol"), m.zone); renderVolume($("#sheet-vol"), m.zone);
+        const page = location.hash;
+        if (page.startsWith("#/now") || page.startsWith("#/queue") ||
+            (prev && prev.now_playing?.id !== m.zone.now_playing?.id)) refreshLive();
+      }
+    } else if (m.type === "positions") {
+      for (const [id, p] of Object.entries(m.zones)) if (S.zones[id]) S.zones[id].position = p;
+      renderPosition();
+    } else if (m.type === "peaks") {
+      S.peaks.delete(m.track_id);
+      if (zone()?.now_playing?.id === m.track_id) peaksFor(m.track_id).then(renderPosition);
+    } else if (m.type === "library") {
+      S.stats = m.stats; railStats();
+    } else if (m.type === "verify") {
+      S.verify[m.track_id] = m.result;
+      const el = document.querySelector(`[data-verify="${m.track_id}"]`);
+      if (el) el.outerHTML = verifyHTML(m.track_id);
+    }
+  };
+  ws.onclose = () => setTimeout(connect, 2000);
+}
+
+function refreshLive() {
+  const h = location.hash;
+  if (h.startsWith("#/now")) renderNow();
+  else if (h.startsWith("#/queue")) renderQueue();
+  else markPlaying();
+}
+function markPlaying() {
+  const id = zone()?.now_playing?.id;
+  document.querySelectorAll("[data-track]").forEach((el) => el.classList.toggle("playing", +el.dataset.track === id));
+  document.querySelectorAll("td.cell").forEach((el) => el.classList.toggle("now", +el.dataset.track === id));
+}
+
+async function railStats() {
+  try {
+    if (!S.stats) S.stats = (await api("/api/stats")).library;
+    const s = S.stats;
+    $("#rail-stats").innerHTML = `${pl(s.albums, "album")} in ${pl(s.works, "work")}<br>${s.multi_version_works} with several versions<br>${pl(s.tracks, "track")}, ${pl(Math.round((s.seconds || 0) / 3600), "hour")}`;
+  } catch {}
+}
+
+/* ---------------- views ---------------- */
+function setNav(name) {
+  document.querySelectorAll("[data-nav]").forEach((a) =>
+    a.dataset.nav === name ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
+}
+
+function albumCard(a) {
+  const many = a.versions > 1;
+  return `<a class="card" href="#/album/${encodeURIComponent(a.id)}">
+    <div style="position:relative">${cover(a)}${many ? `<span class="stack-badge">${a.versions} versions</span>` : ""}</div>
+    <div class="t">${esc(a.title)}</div>
+    <div class="a">${esc(a.album_artist)}</div>
+    <div class="m">${fmtChip(a.best_format)}${a.source_media ? `<span>${esc(a.source_media.split(" → ").pop())}</span>` : ""}${a.year ? `<span>${a.year}</span>` : ""}</div>
+  </a>`;
+}
+
+async function renderLibrary(artist) {
+  setNav(artist ? "artists" : "lib");
+  const L = S.lib;
+  const qs = new URLSearchParams({ sort: L.sort, group: L.group });
+  if (L.fmt) qs.set("fmt", L.fmt);
+  if (artist) qs.set("artist", artist);
+  view.innerHTML = `<h1 style="margin:10px 0 4px">${artist ? esc(artist) : "Library"}</h1>
+    <div class="toolbar">
+      <div class="seg" role="group" aria-label="Filter">
+        ${[["", "All"], ["hires", "Hi-res"], ["dsd", "DSD"], ["multi", "Several versions"]].map(([v, l]) =>
+          `<button data-fmt="${v}" aria-pressed="${L.fmt === v}">${l}</button>`).join("")}
+      </div>
+      <label class="sr" for="sort">Sort</label>
+      <select id="sort" style="width:auto">${[["artist", "Artist"], ["title", "Title"], ["year", "Year"], ["added", "Recently added"]].map(([v, l]) =>
+        `<option value="${v}" ${L.sort === v ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <label class="check"><input type="checkbox" id="group" ${L.group ? "checked" : ""}> One per work</label>
+    </div>
+    <div class="grid" id="grid"><p class="muted">Loading…</p></div>`;
+  view.querySelectorAll("[data-fmt]").forEach((b) => b.onclick = () => { L.fmt = b.dataset.fmt; store.set("lib", L); renderLibrary(artist); });
+  $("#sort").onchange = (e) => { L.sort = e.target.value; store.set("lib", L); renderLibrary(artist); };
+  $("#group").onchange = (e) => { L.group = e.target.checked; store.set("lib", L); renderLibrary(artist); };
+  const albums = await api("/api/albums?" + qs);
+  if (albums.length) return renderProgressive($("#grid"), albums, albumCard);
+  $("#grid").innerHTML = albums.length ? ""
+    : `<div class="empty"><h2>No albums yet</h2><p>${S.stats?.tracks === 0 || !S.stats ? "Tonearm is scanning your music folders. Albums appear as they're found." : "Nothing matches this filter."}</p></div>`;
+}
+
+/* Large libraries: render cards in pages as the user scrolls, so 10,000 albums
+   don't build 10,000 DOM nodes up front. */
+function renderProgressive(container, items, fn, page = 150) {
+  let n = 0;
+  container.innerHTML = "";
+  const sentinel = document.createElement("div");
+  sentinel.style.gridColumn = "1 / -1";
+  const more = () => {
+    container.insertAdjacentHTML("beforeend", items.slice(n, n + page).map(fn).join(""));
+    n += page;
+    container.appendChild(sentinel);
+    if (n >= items.length) { io.disconnect(); sentinel.remove(); }
+  };
+  const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && more(), { rootMargin: "1200px" });
+  more();
+  if (n < items.length) io.observe(sentinel);
+}
+
+async function renderArtists() {
+  setNav("artists");
+  const list = await api("/api/artists");
+  view.innerHTML = `<h1 style="margin:10px 0 16px">Artists</h1><ul class="list">${list.map((a) => `
+    <li><a class="grow" href="#/artist/${encodeURIComponent(a.name)}" style="display:flex;gap:12px;align-items:center">
+      ${a.art ? `<img class="thumb" src="${art(a.art)}" alt="" loading="lazy">` : `<span class="thumb"></span>`}
+      <span class="grow"><div>${esc(a.name)}</div><div class="faint" style="font-size:14px">${a.works} ${a.works === 1 ? "work" : "works"}${a.albums > a.works ? `, ${a.albums} versions` : ""}</div></span></a></li>`).join("")}</ul>`;
+}
+
+function verifyHTML(id) {
+  const r = S.verify[id];
+  if (!r) return `<span data-verify="${id}"></span>`;
+  const label = { ok: "Verified", mismatch: "Checksum mismatch", error: "Decode error", decodes: "Decodes cleanly", running: "Checking…" }[r.status];
+  const cls = r.status === "ok" || r.status === "decodes" ? "ok" : r.status === "running" ? "" : "bad";
+  return `<span class="verify ${cls}" data-verify="${id}" title="${esc(r.detail || r.actual || "")}">${label}</span>`;
+}
+
+async function renderAlbum(id) {
+  setNav("lib");
+  const a = await api(`/api/album/${encodeURIComponent(id)}`);
+  const c = a.curation;
+  const discs = new Set(a.tracks.map((t) => t.disc_no)).size > 1;
+  let lastDisc = null;
+  const rows = a.tracks.map((t, i) => {
+    let head = "";
+    if (discs && t.disc_no !== lastDisc) { lastDisc = t.disc_no; head = `<tr class="disc"><td colspan="5">Disc ${t.disc_no}</td></tr>`; }
+    const mixed = new Set(a.tracks.map((x) => x.format)).size > 1;
+    return head + `<tr data-track="${t.id}" data-i="${i}">
+      <td class="n">${t.track_no ?? ""}</td>
+      <td class="ti">${esc(t.title)}${t.artist !== a.album_artist ? `<small>${esc(t.artist)}</small>` : ""}</td>
+      <td class="r hide-s">${mixed ? fmtChip(t.format) : ""} ${t.dr != null ? `DR${t.dr}` : ""}</td>
+      <td class="r">${verifyHTML(t.id)}</td>
+      <td class="r">${time(t.duration)}</td></tr>`;
+  }).join("");
+  const folders = (a.folders || "").split("\n").filter(Boolean);
+  view.innerHTML = `
+    <div class="album-head">
+      <div class="cover-wrap">${cover(a, "l")}<button class="btn ghost change-art" id="a-art">Change cover</button></div>
+      <div>
+        <h1>${esc(a.title)}</h1>
+        <div style="font-size:20px;margin-top:6px"><a href="#/artist/${encodeURIComponent(a.album_artist)}">${esc(a.album_artist)}</a></div>
+        <div class="facts">
+          ${fmtChip(a.best_format)}
+          ${a.year ? `<span>Released <b>${a.year}</b></span>` : ""}
+          ${a.original_year && a.original_year !== a.year ? `<span>Original <b>${a.original_year}</b></span>` : ""}
+          ${a.label ? `<span>Label <b>${esc(a.label)}</b></span>` : ""}
+          ${a.catalog ? `<span>Cat. <b>${esc(a.catalog)}</b></span>` : ""}
+          ${a.dr != null ? `<span>Album <b>DR${a.dr}</b></span>` : ""}
+          <span><b>${a.track_count}</b> ${a.track_count === 1 ? "track" : "tracks"}, ${time(a.duration)}</span>
+        </div>
+        ${lineageHTML(c.lineage)}
+        <div class="actions">
+          <button class="btn primary" id="a-play"><svg class="icon"><use href="#i-play"/></svg>Play</button>
+          <button class="btn" id="a-next">Play next</button>
+          <button class="btn" id="a-add">Add to queue</button>
+          ${a.versions > 1 ? `<a class="btn" href="#/work/${encodeURIComponent(a.work_id)}"><svg class="icon"><use href="#i-vers"/></svg>Compare ${a.versions} versions</a>` : ""}
+          <button class="btn ghost" id="a-verify">Verify integrity</button>
+          <button class="btn ghost" id="a-lookup">Find release</button>
+        </div>
+      </div>
+    </div>
+    <table class="tracks" aria-label="Tracks"><tbody>${rows}</tbody></table>
+
+    <h2>Provenance</h2>
+    <form class="panel prov" id="prov">${provForm(c)}</form>
+
+    ${a.sidecars ? `<h2>Files with this release</h2><div id="sidecars" class="muted">Loading…</div>` : ""}
+    <h2>Location</h2>
+    <ul class="list">${folders.map((f) => `<li><span class="grow" style="overflow-wrap:anywhere">${esc(f)}</span></li>`).join("")}</ul>
+    ${folders.length > 1 ? `<p class="faint" style="margin-top:8px">This release is spread across ${folders.length} folders and has been assembled from its tags.</p>` : ""}`;
+
+  view.querySelectorAll("tr[data-track]").forEach((tr) => tr.onclick = () => play({ album_id: a.id, index: +tr.dataset.i }));
+  $("#a-play").onclick = () => play({ album_id: a.id });
+  $("#a-next").onclick = async () => { await queueOp({ op: "next", album_id: a.id }); toast("Playing next"); };
+  $("#a-add").onclick = async () => { await queueOp({ op: "add", album_id: a.id }); toast("Added to queue"); };
+  $("#a-verify").onclick = async () => {
+    await api(`/api/album/${encodeURIComponent(a.id)}/verify`, { method: "POST" });
+    toast("Checking every track against its stored checksum");
+  };
+  bindProv(a.id, c);
+  $("#a-art").onclick = () => openArtPicker(a.id);
+  $("#a-lookup").onclick = () => openLookup(a.id);
+  markPlaying();
+  if (a.sidecars) {
+    const files = await api(`/api/album/${encodeURIComponent(a.id)}/sidecars`);
+    $("#sidecars").innerHTML = files.map((f) => `<details class="sidecar"><summary><b>${esc(f.name)}</b><span class="faint">${esc(f.kind)}</span></summary>
+      <pre>${esc(f.text || "(binary file)")}</pre></details>`).join("") || "None";
+    $("#sidecars").classList.remove("muted");
+  }
+}
+
+function provForm(c) {
+  const opt = (sel) => ['<option value="">Unknown</option>', ...S.media.map((m) => `<option ${m === sel ? "selected" : ""}>${esc(m)}</option>`)].join("");
+  const inp = (name, val, label, ph = "") => `<label class="field">${label}<input type="text" name="${name}" value="${esc(val)}" placeholder="${esc(ph)}"></label>`;
+  const steps = (c.lineage && c.lineage.length ? c.lineage : [{ medium: c.source_media || "", equipment: "", notes: "" }]);
+  return `
+    <fieldset>
+      <legend>Source</legend>
+      <label class="field">Played back for this transfer<select name="source_media">${opt(c.source_media)}</select></label>
+      <div class="field">Lineage, earliest generation first
+        <div id="chain">${steps.map((s, i) => chainRow(s, i)).join("")}</div>
+        <button type="button" class="btn ghost" id="add-step" style="justify-self:start">Add generation</button>
+      </div>
+      ${c.detected_media ? `<p class="faint" style="font-size:14px">Detected from tags and folder names: ${esc(c.detected_media)}</p>` : ""}
+      <label class="check"><input type="checkbox" name="preferred" ${c.preferred ? "checked" : ""}> Preferred version of this work</label>
+    </fieldset>
+    <fieldset>
+      <legend>Mastering</legend>
+      <div class="two">${inp("mastering.engineer", c.mastering?.engineer, "Engineer")}${inp("mastering.year", c.mastering?.year, "Year")}</div>
+      ${inp("mastering.notes", c.mastering?.notes, "Notes", "Original analog master, half-speed, 2011 remaster…")}
+    </fieldset>
+    <fieldset>
+      <legend>Pressing / release</legend>
+      <div class="two">${inp("pressing.label", c.pressing?.label, "Label")}${inp("pressing.catalog", c.pressing?.catalog, "Catalog number")}</div>
+      <div class="two">${inp("pressing.country", c.pressing?.country, "Country")}${inp("pressing.year", c.pressing?.year, "Year")}</div>
+      <div class="two">${inp("pressing.matrix", c.pressing?.matrix, "Matrix / runout")}${inp("pressing.plant", c.pressing?.plant, "Pressing plant")}</div>
+    </fieldset>
+    <fieldset>
+      <legend>Transfer</legend>
+      <div class="two">${inp("transfer.by", c.transfer?.by, "Transferred by")}${inp("transfer.date", c.transfer?.date, "Date")}</div>
+      ${inp("transfer.playback", c.transfer?.playback, "Playback chain", "Turntable, cartridge, phono stage / tape deck")}
+      <div class="two">${inp("transfer.adc", c.transfer?.adc, "ADC")}${inp("transfer.software", c.transfer?.software, "Software")}</div>
+      ${inp("transfer.processing", c.transfer?.processing, "Processing applied", "None, de-click, speed correction, EQ…")}
+      <label class="check"><input type="checkbox" name="transfer.untouched" ${c.transfer?.untouched ? "checked" : ""}> Flat transfer, no processing</label>
+    </fieldset>
+    <fieldset style="grid-column:1/-1">
+      <label class="field">Notes<textarea name="notes">${esc(c.notes)}</textarea></label>
+      <label class="field">Reference link<input type="url" name="reference" value="${esc(c.reference)}" placeholder="Seller or label page, Discogs entry, forum thread"></label>
+      ${c.reference && /^https?:\/\//.test(c.reference) ? `<a class="faint" style="font-size:14px;overflow-wrap:anywhere" href="${esc(c.reference)}" target="_blank" rel="noopener">${esc(c.reference)}</a>` : ""}
+      <div style="display:flex;gap:12px;align-items:center"><button class="btn primary" type="submit">Save provenance</button><span class="saved" id="saved" role="status"></span></div>
+      <p class="faint" style="font-size:14px">Stored in Tonearm's database. Your music files are never modified.</p>
+    </fieldset>`;
+}
+function chainRow(s, i) {
+  return `<div class="chain-row" data-step="${i}">
+    <select aria-label="Medium"><option value="">Medium</option>${S.media.map((m) => `<option ${m === s.medium ? "selected" : ""}>${esc(m)}</option>`).join("")}</select>
+    <input type="text" aria-label="Equipment or notes" placeholder="Equipment, notes" value="${esc(s.equipment || s.notes || "")}">
+    <button type="button" class="rm" aria-label="Remove generation">✕</button></div>`;
+}
+function bindProv(albumId) {
+  const form = $("#prov");
+  const chain = $("#chain");
+  const bindRows = () => chain.querySelectorAll(".rm").forEach((b) => b.onclick = () => { b.parentElement.remove(); });
+  bindRows();
+  $("#add-step").onclick = () => { chain.insertAdjacentHTML("beforeend", chainRow({}, chain.children.length)); bindRows(); };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const data = { mastering: {}, pressing: {}, transfer: {} };
+    form.querySelectorAll("[name]").forEach((el) => {
+      const v = el.type === "checkbox" ? el.checked : el.value.trim() || null;
+      const [g, k] = el.name.split(".");
+      if (k) data[g][k] = v; else data[g] = v;
+    });
+    data.lineage = [...chain.children].map((r) => ({ medium: r.querySelector("select").value || null, equipment: r.querySelector("input").value.trim() || null, notes: null }))
+      .filter((s) => s.medium || s.equipment);
+    try {
+      const rec = await api(`/api/album/${encodeURIComponent(albumId)}/curation`, { method: "PUT", body: data });
+      $("#saved").textContent = "Saved";
+      const lin = view.querySelector(".album-head .lineage");
+      const html = lineageHTML(rec.lineage);
+      if (lin) lin.outerHTML = html || ""; else view.querySelector(".album-head .actions").insertAdjacentHTML("beforebegin", html);
+      setTimeout(() => $("#saved") && ($("#saved").textContent = ""), 2500);
+    } catch (err) { $("#saved").textContent = `Not saved: ${err.message}`; }
+  };
+}
+
+async function renderVersionsIndex() {
+  setNav("versions");
+  const albums = await api("/api/albums?fmt=multi&sort=artist");
+  const works = new Map();
+  for (const a of albums) { if (!works.has(a.work_id)) works.set(a.work_id, []); works.get(a.work_id).push(a); }
+  view.innerHTML = `<h1 style="margin:10px 0 4px">Versions</h1>
+    <p class="muted" style="margin-bottom:18px">Works you have in more than one version: different masterings, media, transfers or formats.</p>
+    ${works.size ? `<ul class="list">${[...works.entries()].map(([wid, vs]) => {
+      const pref = vs.find((v) => v.preferred) || vs[0];
+      return `<li><a class="grow" href="#/work/${encodeURIComponent(wid)}" style="display:flex;gap:12px;align-items:center">
+        ${pref.has_art ? `<img class="thumb" src="${art(pref.id)}" alt="" loading="lazy">` : `<span class="thumb"></span>`}
+        <span class="grow"><div><b>${esc(pref.title.replace(/\s*[\(\[].*$/, "") || pref.title)}</b> <span class="muted">${esc(pref.album_artist)}</span></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">${vs.map((v) => `${fmtChip(v.best_format)}${v.source_media ? `<span class="faint" style="font-size:13px">${esc(v.source_media.split(" → ").pop())}</span>` : ""}`).join("")}</div></span>
+        <span class="faint">${vs.length}</span></a></li>`;
+    }).join("")}</ul>`
+    : `<div class="empty"><h2>One version of everything, so far</h2><p>When you add another copy of a record you already have, like a vinyl rip of a CD you own or a new remaster, it appears here for side-by-side comparison.</p></div>`}`;
+}
+
+/* What tells this version apart: edition text, else source + year/catalog. */
+function versionName(v) {
+  if (v.edition) return v.edition;
+  const src = v.curation?.source_media;
+  const bits = [src, v.catalog || v.year].filter(Boolean);
+  return bits.length ? bits.join(" ") : v.best_format;
+}
+
+/* Speed/pitch of a version relative to the reference, from aligning the music. */
+function speedText(cmp, short = false) {
+  if (!cmp) return null;
+  if (!cmp.comparable) return "Not comparable";
+  if (cmp.uncertain) return "Uncertain match";
+  if (Math.abs(cmp.speed_pct) < 0.05 && !cmp.drifts) return "Same speed";
+  const pct = Math.abs(cmp.speed_pct).toFixed(2), c = Math.abs(Math.round(cmp.cents));
+  const dir = cmp.speed_pct > 0 ? "faster" : "slower", pitch = cmp.cents > 0 ? "sharp" : "flat";
+  return short ? `${pct}% ${dir}, ${c}¢ ${pitch}` : `${pct}% ${dir}, ${c} cents ${pitch}`;
+}
+const speedFlag = (cmp) => cmp && cmp.comparable && !cmp.uncertain && (Math.abs(cmp.speed_pct) >= 0.3 || cmp.drifts);
+function driftText(cmp) {
+  if (!cmp || !cmp.drifts || !cmp.drift) return "";
+  const f = (p) => `${Math.abs(p).toFixed(2)}% ${p > 0 ? "faster" : "slower"}`;
+  return `drifts from ${f(cmp.drift.start_pct)} to ${f(cmp.drift.end_pct)}`;
+}
+S.workRef = S.workRef || {};
+
+async function renderWork(workId) {
+  setNav("versions");
+  const chosenRef = S.workRef[workId];
+  const w = await api(`/api/versions/${encodeURIComponent(workId)}${chosenRef ? `?reference=${encodeURIComponent(chosenRef)}` : ""}`);
+  const ref = w.versions.find((v) => v.id === w.reference) || w.versions[0];
+  const cards = w.versions.map((v) => {
+    const c = v.curation, cmpS = v.compare || {};
+    const summary = v.id === ref.id ? "Reference" : cmpS.speed_pct == null ? "" :
+      speedText({ comparable: true, speed_pct: cmpS.speed_pct, cents: cmpS.cents }) + (cmpS.songs < cmpS.of ? ` (${cmpS.songs} of ${cmpS.of} songs)` : "");
+    const rows = [
+      ["Format", fmtChip(v.best_format)],
+      ["Source", esc(c.source_media || "Unknown")],
+      ["Released", esc(v.year || "")],
+      ["Label", esc(v.label || c.pressing?.label || "")],
+      ["Catalog", esc(v.catalog || c.pressing?.catalog || "")],
+      ["Matrix", esc(c.pressing?.matrix || "")],
+      ["Mastering", esc([c.mastering?.engineer, c.mastering?.year, c.mastering?.notes].filter(Boolean).join(", "))],
+      ["Transfer", esc([c.transfer?.playback, c.transfer?.adc].filter(Boolean).join(", "))],
+      ["Processing", c.transfer?.untouched ? "None (flat)" : esc(c.transfer?.processing || "")],
+      ["Speed", summary ? `<span class="${v.id !== ref.id && Math.abs(cmpS.speed_pct || 0) >= 0.3 ? "warn" : ""}">${esc(summary)}</span>` : ""],
+      ["Tuning", cmpS.a4_hz ? `A ≈ ${cmpS.a4_hz.toFixed(1)} Hz` : ""],
+      ["Lead-in", cmpS.lead_in != null ? `${cmpS.lead_in.toFixed(1)} s` : ""],
+      ["Dynamic range", v.dr != null ? `DR${v.dr}` : ""],
+      ["Tracks", `${v.track_count}, ${time(v.duration)}`],
+    ].filter(([, val]) => val);
+    return `<article class="ver ${v.preferred ? "pref" : ""}">
+      <div class="ver-top">${cover(v)}<div><h3><a href="#/album/${encodeURIComponent(v.id)}">${esc(versionName(v))}</a></h3>
+        ${v.preferred ? `<span class="pref-mark">Preferred</span>` : ""}${v.id === ref.id ? `<span class="faint" style="font-size:13px">${v.preferred ? ", " : ""}Reference</span>` : ""}</div></div>
+      ${(c.lineage || []).filter((x) => x.medium).length > 1 ? lineageHTML(c.lineage) : ""}
+      <dl>${rows.map(([k, val]) => `<dt>${k}</dt><dd>${val}</dd>`).join("")}</dl>
+      <div class="actions" style="margin-top:4px"><button class="btn" data-play="${esc(v.id)}"><svg class="icon"><use href="#i-play"/></svg>Play</button></div>
+    </article>`;
+  }).join("");
+
+  const nowId = zone()?.now_playing?.id;
+  const head = w.versions.map((v) => `<th>${esc(versionName(v))}<span class="d">${esc(v.best_format)}${v.id === ref.id ? ", reference" : ""}</span></th>`).join("");
+  const body = w.matrix.map((row) => {
+    const refCell = row.cells[ref.id];
+    return `<tr><td class="song">${esc(row.title)}</td>${w.versions.map((v) => {
+      const c = row.cells[v.id];
+      if (!c) return `<td class="faint">–</td>`;
+      let detail = "";
+      if (v.id !== ref.id && refCell) {
+        const st = speedText(c.cmp, true);
+        if (st) {
+          const dr = driftText(c.cmp);
+          detail = `<span class="d ${speedFlag(c.cmp) ? "drift" : ""}" title="${esc(dr || "Measured by lining up the music with the reference version")}">${esc(st)}</span>${dr ? `<span class="d">${esc(dr)}</span>` : ""}`;
+        } else {
+          const d = c.duration - refCell.duration;   // not analysed yet: plain duration difference
+          detail = `<span class="d" title="Speed comparison appears once both tracks are analysed">${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(1)} s</span>`;
+        }
+      }
+      const lead = c.lead_in != null ? `<span class="d">lead-in ${c.lead_in.toFixed(1)} s</span>` : "";
+      return `<td class="cell ${v.id === ref.id ? "ref" : ""} ${c.track_id === nowId ? "now" : ""}" data-track="${c.track_id}" tabindex="0">
+        ${time(c.duration)}${c.dr != null ? ` <span class="faint">DR${c.dr}</span>` : ""}${detail}${lead}</td>`;
+    }).join("")}</tr>`;
+  }).join("");
+
+  view.innerHTML = `<h1 style="margin:10px 0 2px">${esc(w.title)}</h1>
+    <div style="font-size:20px" class="muted">${esc(w.album_artist)}, ${w.versions.length} versions</div>
+    <div class="versions" style="margin-top:20px">${cards}</div>
+    <h2>Track by track</h2>
+    <div class="toolbar"><label class="field" style="flex-direction:row;display:flex;align-items:center;gap:8px">Compare against
+      <select id="ref-pick" style="width:auto">${w.versions.map((v) => `<option value="${esc(v.id)}" ${v.id === ref.id ? "selected" : ""}>${esc(versionName(v))}</option>`).join("")}</select></label></div>
+    <p class="muted">Speed and pitch come from lining up the music itself against the reference at points every few seconds, so silence and tape leader don't skew them. On analog transfers speed and pitch move together: 1% faster is 17 cents sharp. Tuning shows where the instruments sit against A = 440 Hz. Tap a cell to play that version; while a song is playing, tapping it in another version switches at the same moment.</p>
+    <div class="matrix-wrap"><table class="matrix"><thead><tr><th class="song">Song</th>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+  $("#ref-pick").onchange = (e) => { S.workRef[workId] = e.target.value; renderWork(workId); };
+
+  view.querySelectorAll("[data-play]").forEach((b) => b.onclick = () => play({ album_id: b.dataset.play }));
+  view.querySelectorAll("td.cell").forEach((td) => {
+    const go = async () => {
+      const id = +td.dataset.track;
+      const z = zone();
+      const row = w.matrix.find((r) => Object.values(r.cells).some((c) => c.track_id === id));
+      const sameSong = z?.now_playing && Object.values(row.cells).some((c) => c.track_id === z.now_playing.id);
+      if (sameSong && (z.state === "playing" || z.state === "paused")) {
+        await api(`/api/zones/${encodeURIComponent(S.zoneId)}/switch`, { method: "POST", body: { track_id: id } });
+      } else {
+        const v = w.versions.find((v) => v.tracks.some((t) => t.id === id));
+        await play({ album_id: v.id, index: v.tracks.findIndex((t) => t.id === id) });
+      }
+    };
+    td.onclick = go;
+    td.onkeydown = (e) => { if (e.key === "Enter") go(); };
+  });
+}
+
+async function renderSearch(q) {
+  setNav("");
+  if (!q) return renderLibrary();
+  const r = await api(`/api/search?q=${encodeURIComponent(q)}`);
+  view.innerHTML = `<h1 style="margin:10px 0 12px">Results for “${esc(q)}”</h1>
+    ${r.artists.length ? `<h2>Artists</h2><ul class="list">${r.artists.map((a) => `<li><a class="grow" href="#/artist/${encodeURIComponent(a.name)}">${esc(a.name)}</a></li>`).join("")}</ul>` : ""}
+    ${r.albums.length ? `<h2>Albums</h2><div class="grid">${r.albums.map((a) => albumCard(a).replace("</a>", a.match ? `<div class="why">${esc(a.match)}</div></a>` : "</a>")).join("")}</div>` : ""}
+    ${r.tracks.length ? `<h2>Tracks</h2><table class="tracks"><tbody>${r.tracks.map((t) => `<tr data-track="${t.id}" data-album="${esc(t.album_id)}">
+      <td class="ti">${esc(t.title)}<small>${esc(t.artist)} — ${esc(t.album)}</small></td><td class="r hide-s">${fmtChip(t.format)}</td><td class="r">${time(t.duration)}</td></tr>`).join("")}</tbody></table>` : ""}
+    ${!r.artists.length && !r.albums.length && !r.tracks.length ? `<div class="empty"><p>Nothing matches. Search covers titles, artists, composers, labels, catalog numbers, editions, source media, mastering engineers and your provenance notes.</p></div>` : ""}`;
+  view.querySelectorAll("tr[data-track]").forEach((tr) => tr.onclick = () => play({ track_ids: [+tr.dataset.track] }));
+}
+
+async function renderQueue() {
+  setNav("queue");
+  const z = zone();
+  if (!z) { view.innerHTML = `<div class="empty"><h2>No zone selected</h2><p>Choose a zone to see what's queued on it.</p><button class="btn" id="pick">Choose zone</button></div>`; $("#pick").onclick = () => openZones(); return; }
+  const q = await api(`/api/zones/${encodeURIComponent(z.id)}/queue`);
+  view.innerHTML = `<div style="display:flex;align-items:end;gap:12px;margin:10px 0 14px"><h1 style="margin-right:auto">Queue</h1>
+      ${q.tracks.length ? `<button class="btn ghost" id="clear">Clear</button>` : ""}</div>
+    <p class="muted">On ${esc(z.name)}</p>
+    ${q.tracks.length ? `<ul class="list">${q.tracks.map((t, i) => `
+      <li class="${i === q.index ? "current" : ""}">
+        ${t.album_id ? `<img class="thumb" src="${art(t.album_id)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">` : ""}
+        <button class="grow" data-jump="${i}" style="background:none;border:0;text-align:left;padding:0;min-width:0">
+          <div>${esc(t.title)}</div><div class="faint" style="font-size:14px">${esc(t.artist)} — ${esc(t.album)}</div></button>
+        ${fmtChip(t.format)}
+        <span class="faint">${time(t.duration)}</span>
+        ${i !== q.index ? `<button class="x" data-rm="${i}" aria-label="Remove ${esc(t.title)}">✕</button>` : `<span style="width:28px"></span>`}
+      </li>`).join("")}</ul>`
+    : `<div class="empty"><p>The queue is empty. Play an album or use “Add to queue”.</p></div>`}`;
+  view.querySelectorAll("[data-jump]").forEach((b) => b.onclick = () => control("jump", +b.dataset.jump));
+  view.querySelectorAll("[data-rm]").forEach((b) => b.onclick = async () => { await queueOp({ op: "remove", index: +b.dataset.rm }); renderQueue(); });
+  $("#clear") && ($("#clear").onclick = async () => { await queueOp({ op: "clear" }); renderQueue(); });
+}
+
+async function renderNow() {
+  setNav("now");
+  const z = zone(), t = z?.now_playing;
+  if (!t) {
+    view.innerHTML = `<div class="empty"><h2>Nothing playing</h2><p>${z ? `${esc(z.name)} is idle.` : "Choose a zone, then pick something from your library."}</p></div>`;
+    return;
+  }
+  const sp = z.signal_path || {};
+  const album = await api(`/api/album/${encodeURIComponent(t.album_id)}`).catch(() => null);
+  const qcol = { "bit-perfect": "var(--amber)", lossless: "var(--paper)", converted: "var(--rose)" }[sp.quality] || "var(--faint)";
+  view.innerHTML = `<div class="np">
+    <div>${album ? cover(album, "l") : ""}</div>
+    <div>
+      <h1 class="np-title">${esc(t.title)}</h1>
+      <div style="font-size:20px;margin-top:6px">${esc(t.artist)}</div>
+      <div class="muted" style="margin-top:2px;display:flex;gap:14px;flex-wrap:wrap"><a href="#/album/${encodeURIComponent(t.album_id)}">${esc(t.album)}</a>${album?.versions > 1 ? `<a href="#/work/${encodeURIComponent(album.work_id)}">Compare ${album.versions} versions</a>` : ""}</div>
+      ${album ? lineageHTML(album.curation.lineage) : ""}
+      <canvas class="big-wave" id="np-wave" aria-label="Seek" role="slider" tabindex="0"></canvas>
+      <div class="muted" id="np-pos" style="margin-top:6px"></div>
+      <div class="volbox" id="np-vol" style="margin-top:14px"></div>
+      <h2>Signal path</h2>
+      <div class="quality" style="color:${qcol}"><span class="lamp ${esc(sp.quality)}"></span>${esc(qualityLabel(sp.quality))}</div>
+      <div class="signal" style="--quality:${qcol}">
+        <div class="node"><span>${esc(sp.source || t.format)}<small>Source file</small></span></div>
+        ${(sp.steps || []).map((s) => `<div class="node"><span>${esc(s)}</span></div>`).join("")}
+        <div class="node"><span>${esc(sp.output || z.name)}<small>${esc(z.name)}</small></span></div>
+      </div>
+    </div></div>`;
+  bindScrub($("#np-wave"), () => zone()?.now_playing?.duration);
+  renderVolume($("#np-vol"), z);
+  await peaksFor(t.id);
+  renderPosition();
+}
+
+/* ---------------- settings ---------------- */
+const THEMES = [
+  { id: null, name: "System", note: "Follows your device", sw: ["#1c1713", "#e3e6ea", "#f0b54a"] },
+  { id: "dark", name: "Dark", note: "Warm tape oxide", sw: ["#1c1713", "#2a231d", "#ede4d6", "#f0b54a"] },
+  { id: "light", name: "Light", note: "Archive grey", sw: ["#e3e6ea", "#f2f3f5", "#231c16", "#a86a00"] },
+  { id: "vintage", name: "Vintage", note: "1970s keycaps", sw: ["#ddd3bf", "#77736b", "#d9541e", "#2f6f80"] },
+  { id: "oled", name: "OLED Black", note: "True black", sw: ["#000000", "#161616", "#e9e6e1", "#f0b54a"] },
+];
+function applyTheme(id) {
+  if (id) document.documentElement.dataset.theme = id; else delete document.documentElement.dataset.theme;
+  store.set("theme", id);
+  const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+  document.querySelector('meta[name="theme-color"]').setAttribute("content", bg);
+  renderPosition();
+}
+
+async function renderSettings() {
+  setNav("settings");
+  const cur = store.get("theme", null);
+  const st = await api("/api/stats");
+  const md = await api("/api/metadata/settings");
+  const L = st.library, sc = st.scan, an = st.analysis;
+  view.innerHTML = `<h1 style="margin:10px 0 18px">Settings</h1>
+    <h2 style="margin-top:0">Appearance</h2>
+    <div class="themes" role="radiogroup" aria-label="Theme">${THEMES.map((t) => `
+      <button class="theme-opt" role="radio" aria-checked="${t.id === cur}" data-theme-id="${t.id ?? ""}">
+        <span class="swatch" aria-hidden="true">${t.sw.map((c) => `<span style="background:${c}"></span>`).join("")}</span>
+        <span><b>${t.name}</b><br><span class="faint" style="font-size:14px">${t.note}</span></span>
+      </button>`).join("")}</div>
+    <p class="faint" style="margin-top:8px;font-size:14px">Saved on this device.</p>
+
+    <h2>Metadata sources</h2>
+    <p class="muted" style="max-width:68ch">Used only when you press Find release on an album. Matches are suggestions you review; your files are never changed.</p>
+    <form id="md-form" class="md-form">
+      <label class="field">Discogs personal access token ${md.discogs_token ? `<span class="saved">Saved</span>` : ""}
+        <input type="password" id="md-discogs" autocomplete="off" placeholder="${md.discogs_token ? "Leave empty to keep the saved token" : "Paste token"}">
+        <span class="faint" style="font-size:13px">Free: discogs.com → Settings → Developers → Generate new token. Needed for Discogs search.</span></label>
+      <label class="field">AcoustID application key ${md.acoustid_key ? `<span class="saved">Saved</span>` : ""}
+        <input type="password" id="md-acoustid" autocomplete="off" placeholder="${md.acoustid_key ? "Leave empty to keep the saved key" : "Paste key"}">
+        <span class="faint" style="font-size:13px">Free: acoustid.org/new-application. Enables Identify by audio${md.fingerprinting ? "" : ". Also needs Chromaprint's fpcalc installed on the server"}.</span></label>
+      <label class="field">Contact email for MusicBrainz
+        <input type="text" id="md-contact" value="${esc(md.contact)}" placeholder="you@example.com">
+        <span class="faint" style="font-size:13px">MusicBrainz asks apps to identify who is calling. Sent only to MusicBrainz.</span></label>
+      <div class="actions"><button class="btn primary" type="submit">Save</button>
+        ${md.discogs_token || md.acoustid_key ? `<button class="btn ghost" type="button" id="md-clear">Remove saved keys</button>` : ""}<span class="saved" id="md-saved" role="status"></span></div>
+    </form>
+
+    <h2>Library</h2>
+    <p>${pl(L.albums, "album")} in ${pl(L.works, "work")}, ${pl(L.tracks, "track")}${L.dsd_tracks ? `, ${L.dsd_tracks} in DSD` : ""}.
+      ${L.multi_version_works === 1 ? "1 work has" : `${L.multi_version_works} works have`} more than one version.</p>
+    <p class="muted">${sc.running ? `Scanning now: ${sc.scanned} files checked.` : sc.last ? `Last scanned ${new Date(sc.last * 1000).toLocaleString()}.` : ""}
+      ${an.running ? ` Measuring waveforms and dynamic range (${L.analysed} of ${L.tracks} done).` : ` Waveforms and dynamic range measured for ${L.analysed} of ${L.tracks} tracks.`}</p>
+    ${sc.offline?.length ? `<p style="color:var(--rose)">Not found during the last scan, so their albums were kept: ${sc.offline.map(esc).join(", ")}. Check the drive or share is mounted.</p>` : ""}
+    <div class="actions">
+      <button class="btn" id="rescan">Scan for changes</button>
+      <button class="btn ghost" id="fullscan">Re-read all tags</button>
+    </div>
+
+    <h2>Zones</h2>
+    ${Object.values(S.zones).length ? `<ul class="list">${Object.values(S.zones).map((z) => `<li>
+      <svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg>
+      <span class="grow"><div>${esc(z.name)}</div><div class="faint" style="font-size:14px">${zoneSubtitle(z)}</div></span></li>`).join("")}</ul>` : ""}
+    <p class="muted" style="margin-top:10px">DLNA renderers and Apple TVs are found automatically. If one doesn't appear, add its description URL to TONEARM_RENDERERS on the server. Windows PCs join when Tonearm Agent runs on them.</p>`;
+  view.querySelectorAll("[data-theme-id]").forEach((b) => b.onclick = () => {
+    applyTheme(b.dataset.themeId || null);
+    view.querySelectorAll("[data-theme-id]").forEach((x) => x.setAttribute("aria-checked", x === b ? "true" : "false"));
+  });
+  $("#md-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { contact: $("#md-contact").value.trim() };
+    if ($("#md-discogs").value.trim()) body.discogs_token = $("#md-discogs").value.trim();
+    if ($("#md-acoustid").value.trim()) body.acoustid_key = $("#md-acoustid").value.trim();
+    await api("/api/metadata/settings", { method: "PUT", body });
+    toast("Metadata settings saved"); renderSettings();
+  };
+  $("#md-clear") && ($("#md-clear").onclick = async () => {
+    await api("/api/metadata/settings", { method: "PUT", body: { discogs_token: "", acoustid_key: "" } });
+    toast("Saved keys removed"); renderSettings();
+  });
+  $("#rescan").onclick = async () => { await api("/api/scan", { method: "POST" }); toast("Scanning for changes"); };
+  $("#fullscan").onclick = async () => { await api("/api/scan?full=true", { method: "POST" }); toast("Re-reading every file's tags"); };
+}
+
+/* ---------------- router ---------------- */
+let searchTimer;
+$("#q").addEventListener("input", (e) => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => { location.hash = e.target.value.trim() ? `#/search/${encodeURIComponent(e.target.value.trim())}` : "#/"; }, 250);
+});
+
+async function route() {
+  const [, page, arg] = location.hash.replace(/^#\/?/, "#/").split("/");
+  const a = arg ? decodeURIComponent(arg) : "";
+  try {
+    if (page === "album") await renderAlbum(a);
+    else if (page === "work") await renderWork(a);
+    else if (page === "artists") await renderArtists();
+    else if (page === "artist") await renderLibrary(a);
+    else if (page === "versions") await renderVersionsIndex();
+    else if (page === "queue") await renderQueue();
+    else if (page === "now") await renderNow();
+    else if (page === "search") await renderSearch(a);
+    else if (page === "settings") await renderSettings();
+    else await renderLibrary();
+  } catch (e) {
+    view.innerHTML = `<div class="empty"><h2>This page didn't load</h2><p>${esc(e.message)}</p><p>Check that Tonearm Core is running, then reload.</p></div>`;
+  }
+  if (!page || !["now", "queue"].includes(page)) window.scrollTo(0, 0);
+}
+window.addEventListener("hashchange", route);
+
+(async function init() {
+  applyTheme(store.get("theme", null));
+  try { const s = await api("/api/stats"); S.stats = s.library; S.media = s.source_media; } catch {}
+  railStats();
+  connect();
+  route();
+})();

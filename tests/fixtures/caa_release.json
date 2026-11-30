@@ -1,0 +1,34 @@
+{
+ "images": [
+  {
+   "types": [
+    "Front"
+   ],
+   "front": true,
+   "back": false,
+   "approved": true,
+   "id": 1,
+   "image": "https://coverartarchive.org/img/front.jpg",
+   "thumbnails": {
+    "250": "https://coverartarchive.org/img/front-250.jpg",
+    "500": "https://coverartarchive.org/img/front-500.jpg",
+    "1200": "https://coverartarchive.org/img/front-1200.jpg"
+   }
+  },
+  {
+   "types": [
+    "Back"
+   ],
+   "front": false,
+   "back": true,
+   "approved": true,
+   "id": 2,
+   "image": "https://coverartarchive.org/img/back.jpg",
+   "thumbnails": {
+    "250": "https://coverartarchive.org/img/back-250.jpg",
+    "500": "https://coverartarchive.org/img/back-500.jpg"
+   }
+  }
+ ],
+ "release": "https://musicbrainz.org/release/506c0487-f4a6-439d-8db8-ab53026d3865"
+}

@@ -1,0 +1,55 @@
+{
+ "pagination": {
+  "page": 1,
+  "pages": 1,
+  "items": 2
+ },
+ "results": [
+  {
+   "id": 90410001,
+   "type": "release",
+   "master_id": 68362,
+   "title": "Bill Evans - Trio 64",
+   "year": "2012",
+   "country": "Japan",
+   "format": [
+    "SACD",
+    "Album",
+    "Limited Edition",
+    "Reissue",
+    "SHM-SACD"
+   ],
+   "label": [
+    "Verve Records",
+    "Universal Music"
+   ],
+   "catno": "UCGU-9041",
+   "barcode": [
+    "4988005717696"
+   ],
+   "thumb": "https://i.discogs.com/t1.jpeg",
+   "cover_image": "https://i.discogs.com/c1.jpeg",
+   "uri": "/release/90410001-Bill-Evans-Trio-64"
+  },
+  {
+   "id": 7955138,
+   "type": "release",
+   "master_id": 68362,
+   "title": "Bill Evans - Trio 64 Plus",
+   "year": "",
+   "country": "Spain",
+   "format": [
+    "CD",
+    "Compilation"
+   ],
+   "label": [
+    "Verve Records"
+   ],
+   "catno": "840 837-2",
+   "barcode": [],
+   "thumb": "https://i.discogs.com/t2.jpeg",
+   "cover_image": "https://i.discogs.com/c2.jpeg",
+   "uri": "/release/7955138-Bill-Evans-Trio-64-Plus"
+  }
+ ]
+}

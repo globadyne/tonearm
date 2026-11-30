@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+build/
+dist/
+*.spec
+
+# Local settings and data (never commit: may hold your paths and API keys)
+tonearm.conf
+data/
+settings.json
+*.db
+*.db-wal
+*.db-shm
+
+# OS
+.DS_Store
+Thumbs.db

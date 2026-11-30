@@ -1,0 +1,19 @@
+# systemd unit for running Tonearm Core without Docker.
+# Install:  sudo cp tonearm.service /etc/systemd/system/ && sudo systemctl enable --now tonearm
+[Unit]
+Description=Tonearm Core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tonearm
+WorkingDirectory=/opt/tonearm
+Environment=TONEARM_MUSIC=/srv/music
+Environment=TONEARM_DATA=/var/lib/tonearm
+Environment=TONEARM_PORT=8686
+ExecStart=/opt/tonearm/venv/bin/python -m server.main
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

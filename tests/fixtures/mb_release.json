@@ -1,0 +1,165 @@
+{
+ "id": "506c0487-f4a6-439d-8db8-ab53026d3865",
+ "title": "Trio 64",
+ "status": "Official",
+ "date": "2012-07-25",
+ "country": "JP",
+ "barcode": "4988005717696",
+ "artist-credit": [
+  {
+   "name": "Bill Evans",
+   "joinphrase": "",
+   "artist": {
+    "id": "8247a3f2-3a8e-4256-b322-6c57b03a4e36",
+    "name": "Bill Evans",
+    "sort-name": "Evans, Bill"
+   }
+  }
+ ],
+ "label-info": [
+  {
+   "catalog-number": "UCGU-9041",
+   "label": {
+    "id": "verve",
+    "name": "Verve"
+   }
+  }
+ ],
+ "release-group": {
+  "id": "2c42a245-69b2-3294-912f-0f2430904b80",
+  "title": "Trio 64",
+  "primary-type": "Album",
+  "first-release-date": "1964"
+ },
+ "media": [
+  {
+   "position": 1,
+   "format": "SHM-SACD",
+   "track-count": 8,
+   "tracks": [
+    {
+     "id": "t1",
+     "number": "1",
+     "position": 1,
+     "title": "Little Lulu",
+     "length": 234695,
+     "recording": {
+      "id": "rec1",
+      "title": "Little Lulu",
+      "length": 234695
+     }
+    },
+    {
+     "id": "t2",
+     "number": "2",
+     "position": 2,
+     "title": "A Sleeping Bee",
+     "length": 335000,
+     "recording": {
+      "id": "rec2",
+      "title": "A Sleeping Bee",
+      "length": 335000
+     }
+    },
+    {
+     "id": "t3",
+     "number": "3",
+     "position": 3,
+     "title": "Always",
+     "length": 245000,
+     "recording": {
+      "id": "rec3",
+      "title": "Always",
+      "length": 245000
+     }
+    },
+    {
+     "id": "t4",
+     "number": "4",
+     "position": 4,
+     "title": "Santa Claus Is Coming to Town",
+     "length": 265000,
+     "recording": {
+      "id": "rec4",
+      "title": "Santa Claus Is Coming to Town",
+      "length": 265000
+     }
+    },
+    {
+     "id": "t5",
+     "number": "5",
+     "position": 5,
+     "title": "I'll See You Again",
+     "length": 236000,
+     "recording": {
+      "id": "rec5",
+      "title": "I'll See You Again",
+      "length": 236000
+     }
+    },
+    {
+     "id": "t6",
+     "number": "6",
+     "position": 6,
+     "title": "For Heaven's Sake",
+     "length": 268000,
+     "recording": {
+      "id": "rec6",
+      "title": "For Heaven's Sake",
+      "length": 268000
+     }
+    },
+    {
+     "id": "t7",
+     "number": "7",
+     "position": 7,
+     "title": "Dancing in the Dark",
+     "length": 278000,
+     "recording": {
+      "id": "rec7",
+      "title": "Dancing in the Dark",
+      "length": 278000
+     }
+    },
+    {
+     "id": "t8",
+     "number": "8",
+     "position": 8,
+     "title": "Everything Happens to Me",
+     "length": 281000,
+     "recording": {
+      "id": "rec8",
+      "title": "Everything Happens to Me",
+      "length": 281000
+     }
+    }
+   ]
+  }
+ ],
+ "relations": [
+  {
+   "type": "mastering",
+   "direction": "backward",
+   "artist": {
+    "id": "m1",
+    "name": "Example Mastering Engineer"
+   },
+   "attributes": []
+  },
+  {
+   "type": "producer",
+   "direction": "backward",
+   "artist": {
+    "id": "p1",
+    "name": "Creed Taylor"
+   },
+   "attributes": []
+  }
+ ],
+ "cover-art-archive": {
+  "front": true,
+  "back": true,
+  "count": 2,
+  "artwork": true
+ }
+}

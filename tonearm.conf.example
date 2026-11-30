@@ -1,0 +1,22 @@
+# Tonearm settings. Copy to tonearm.conf (the launchers do this on first run) and edit.
+# Environment variables override anything here.
+
+# Music folders. Separate several with |  e.g.  D:\Music|E:\Vinyl Rips   or   /Volumes/Music|/Volumes/Archive
+TONEARM_MUSIC=
+
+# Where the database and artwork cache live (put this on an SSD). Empty = per-OS default:
+#   Windows: %LOCALAPPDATA%\Tonearm   macOS: ~/Library/Application Support/Tonearm   Linux: ~/.local/share/tonearm
+TONEARM_DATA=
+
+TONEARM_PORT=8686
+# LAN address the Eversolo/Apple TV use to reach this computer. Empty = auto-detect.
+TONEARM_HOST=
+# Add DLNA renderers discovery can't see (comma-separated description URLs)
+TONEARM_RENDERERS=
+
+# Performance
+TONEARM_SCAN_WORKERS=4
+TONEARM_ANALYSIS_WORKERS=2
+TONEARM_DB_CACHE_MB=512
+TONEARM_RAM_CACHE_MB=2048
+TONEARM_RESCAN=3600

@@ -1,0 +1,681 @@
+"""Tonearm Core: HTTP API, web app, media serving and zone control."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import mimetypes
+import os
+import re
+import socket
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import analysis, config, metadata, prefetch
+from .library import SOURCE_MEDIA, Library
+from .zones.agent import AgentZone
+from .zones.airplay import AirPlayDiscovery
+from .zones.base import ZoneManager
+from .zones.upnp import DLNA_FLAGS, MIME, UpnpDiscovery
+
+logging.basicConfig(level=os.environ.get("TONEARM_LOG", "INFO"),
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("tonearm")
+
+STATIC = Path(__file__).parent / "static"
+library = Library()
+analyzer = analysis.Analyzer(library)
+zones = ZoneManager(library)
+zones.on_track_change = lambda z: analyzer.request(z.queue[z.index:z.index + 3])
+
+
+def _peaks_ready(track_id: int):
+    """Tell web clients a waveform just became available (called from a worker thread)."""
+    loop = getattr(app.state, "loop", None)
+    if loop:
+        loop.call_soon_threadsafe(zones.broadcast, {"type": "peaks", "track_id": track_id})
+
+
+analyzer.on_done = _peaks_ready
+verify_results: dict[int, dict] = {}
+
+
+def lan_ip() -> str:
+    if config.ADVERTISE_HOST:
+        return config.ADVERTISE_HOST
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def media_base() -> str:
+    return f"http://{lan_ip()}:{config.HTTP_PORT}"
+
+
+def run_scan(full=False):
+    def job():
+        library.scan(full=full)
+        zones.broadcast({"type": "library", "stats": library.stats()})
+        analyzer.kick()
+    threading.Thread(target=job, daemon=True, name="scan").start()
+
+
+async def rescan_loop():
+    while config.RESCAN_INTERVAL > 0:
+        await asyncio.sleep(config.RESCAN_INTERVAL)
+        run_scan()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.loop = asyncio.get_running_loop()
+    analyzer.start()
+    run_scan()
+    tasks = [asyncio.create_task(rescan_loop())]
+    discovery = os.environ.get("TONEARM_DISCOVERY", "1") != "0"
+    if discovery or config.RENDERERS:
+        upnp = UpnpDiscovery(zones, library, media_base)
+        upnp.static_only = not discovery
+        tasks.append(asyncio.create_task(upnp.run()))
+    if discovery:
+        tasks.append(asyncio.create_task(AirPlayDiscovery(zones, library).run()))
+    log.info("Tonearm Core on %s, music: %s", media_base(), ", ".join(map(str, config.MUSIC_DIRS)))
+    yield
+    for t in tasks:
+        t.cancel()
+    for z in list(zones.zones.values()):
+        try:
+            await z.close()
+        except Exception:
+            pass
+
+
+app = FastAPI(title="Tonearm", lifespan=lifespan)
+
+
+class SelectiveGZip:
+    """Compress API and web-app responses (a 6,000-album list shrinks ~8x).
+    Audio and artwork are never touched: /media must stay byte-exact with
+    working Range requests for the renderers."""
+
+    def __init__(self, app):
+        from starlette.middleware.gzip import GZipMiddleware
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=1024)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and (scope["path"].startswith("/api/") or scope["path"].startswith("/static/")
+                                        or scope["path"] == "/"):
+            return await self.gzip(scope, receive, send)
+        return await self.app(scope, receive, send)
+
+
+app.add_middleware(SelectiveGZip)
+
+
+# ---------------- library API ----------------
+@app.get("/api/stats")
+def stats():
+    return {"library": library.stats(), "scan": library.scan_state, "analysis": analyzer.state,
+            "ram_cache": prefetch.cache.stats(),
+            "source_media": SOURCE_MEDIA}
+
+
+@app.post("/api/scan")
+def scan(full: bool = False):
+    run_scan(full)
+    return {"started": True}
+
+
+@app.get("/api/albums")
+def albums(sort: str = "artist", artist: str | None = None, fmt: str | None = None, group: bool = False):
+    return library.albums(sort=sort, artist=artist, fmt=fmt, group_versions=group)
+
+
+@app.get("/api/album/{album_id}")
+def album(album_id: str):
+    a = library.album(album_id)
+    if not a:
+        raise HTTPException(404)
+    return a
+
+
+@app.get("/api/album/{album_id}/sidecars")
+def sidecars(album_id: str):
+    return library.sidecars(album_id)
+
+
+@app.put("/api/album/{album_id}/curation")
+async def put_curation(album_id: str, request: Request):
+    data = await request.json()
+    try:
+        rec = library.set_curation(album_id, data)
+    except KeyError:
+        raise HTTPException(404)
+    return rec
+
+
+@app.post("/api/album/{album_id}/verify")
+async def verify(album_id: str):
+    a = library.album(album_id)
+    if not a:
+        raise HTTPException(404)
+
+    async def job():
+        for t in a["tracks"]:
+            verify_results[t["id"]] = {"status": "running"}
+            zones.broadcast({"type": "verify", "track_id": t["id"], "result": verify_results[t["id"]]})
+            res = await asyncio.to_thread(analysis.verify_track, t)
+            verify_results[t["id"]] = res
+            zones.broadcast({"type": "verify", "track_id": t["id"], "album_id": album_id, "result": res})
+    asyncio.create_task(job())
+    return {"started": True, "tracks": len(a["tracks"])}
+
+
+@app.get("/api/album/{album_id}/verify")
+def verify_status(album_id: str):
+    a = library.album(album_id)
+    if not a:
+        raise HTTPException(404)
+    return {t["id"]: verify_results.get(t["id"]) for t in a["tracks"]}
+
+
+@app.get("/api/album/{album_id}/art-options")
+def art_options(album_id: str):
+    try:
+        return library.art_options(album_id)
+    except KeyError:
+        raise HTTPException(404)
+
+
+@app.get("/api/art-preview")
+def art_preview(album_id: str, source: str, size: int = 300):
+    """Thumbnail of a candidate image, only for images that belong to the album."""
+    from io import BytesIO
+    from PIL import Image
+    from .library import art_bytes
+    try:
+        valid = {o["source"] for o in library.art_options(album_id)["options"]}
+    except KeyError:
+        raise HTTPException(404)
+    if source not in valid:
+        raise HTTPException(403)
+    data = art_bytes(source)
+    if not data:
+        raise HTTPException(404)
+    img = Image.open(BytesIO(data)).convert("RGB")
+    img.thumbnail((min(size, 800), min(size, 800)))
+    out = BytesIO()
+    img.save(out, "JPEG", quality=82)
+    return Response(out.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
+
+
+@app.put("/api/album/{album_id}/art")
+async def choose_art(album_id: str, request: Request):
+    body = await request.json()
+    try:
+        v = library.choose_art(album_id, body.get("source"))
+    except KeyError:
+        raise HTTPException(404)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"art_v": v}
+
+
+# ---------------- online metadata (Find release) ----------------
+def _lookup_album(album_id: str) -> dict:
+    a = library.album(album_id)
+    if not a:
+        raise HTTPException(404)
+    return a
+
+
+@app.get("/api/metadata/settings")
+def metadata_settings():
+    return metadata.settings.public()
+
+
+@app.put("/api/metadata/settings")
+async def put_metadata_settings(request: Request):
+    metadata.settings.update(await request.json())
+    return metadata.settings.public()
+
+
+@app.post("/api/album/{album_id}/lookup")
+async def lookup(album_id: str, request: Request):
+    """Search MusicBrainz/Discogs. Body may override the query; defaults come from the album."""
+    a = _lookup_album(album_id)
+    body = await request.json()
+    q = {"catno": body.get("catno", a.get("catalog") or a["curation"]["pressing"].get("catalog")),
+         "barcode": body.get("barcode", a.get("barcode")),
+         "title": body.get("title", a.get("work_title") or a["title"]),
+         "artist": body.get("artist", a["album_artist"])}
+    q = {k: (v or "").strip() for k, v in q.items()}
+    res = await metadata.search(a, q, body.get("sources") or ["musicbrainz", "discogs"])
+    res["query"] = q
+    return res
+
+
+@app.post("/api/album/{album_id}/identify")
+async def identify(album_id: str):
+    """Identify the release from the audio itself (AcoustID), for untagged rips."""
+    a = _lookup_album(album_id)
+    tracks = a["tracks"][:3]
+    try:
+        results = await metadata.acoustid_identify([t["path"] for t in tracks], [t.get("lead_in") or 0 for t in tracks])
+    except metadata.LookupError_ as e:
+        return {"results": [], "errors": {"acoustid": str(e)}}
+    return {"results": results, "errors": {}}
+
+
+@app.get("/api/album/{album_id}/lookup/{source}/{rid}")
+async def lookup_details(album_id: str, source: str, rid: str):
+    a = _lookup_album(album_id)
+    try:
+        rel = await metadata.details(source, rid)
+    except metadata.LookupError_ as e:
+        raise HTTPException(502, str(e))
+    if not rel:
+        raise HTTPException(404, "release not found")
+    return {"release": rel, "suggestions": metadata.suggestions(rel, a["curation"]),
+            "timings": metadata.timing_comparison(rel, a["tracks"]),
+            "links": a["curation"].get("links") or {}}
+
+
+@app.post("/api/album/{album_id}/lookup/apply")
+async def lookup_apply(album_id: str, request: Request):
+    """Apply chosen fields from a release into provenance and remember the match."""
+    a = _lookup_album(album_id)
+    body = await request.json()
+    rel = await metadata.details(body["source"], body["id"])
+    if not rel:
+        raise HTTPException(404, "release not found")
+    chosen = set(body.get("fields") or [])
+    data: dict = {}
+    for s in metadata.suggestions(rel, a["curation"]):
+        if s["field"] not in chosen:
+            continue
+        group, _, key = s["field"].partition(".")
+        if key:
+            data.setdefault(group, {})[key] = s["suggested"]
+        else:
+            data[group] = s["suggested"]
+    if body.get("link", True):
+        links = dict(a["curation"].get("links") or {})
+        if rel["source"] == "musicbrainz":
+            links.update(musicbrainz_release=rel["id"], musicbrainz_release_group=rel.get("release_group"))
+        else:
+            links.update(discogs_release=rel["id"], discogs_master=rel.get("master_id"))
+        data["links"] = links
+    rec = library.set_curation(album_id, data)
+    library.rebuild_albums()     # a linked release group can regroup versions
+    return {"curation": rec, "work_id": library.album(album_id)["work_id"]}
+
+
+@app.post("/api/album/{album_id}/lookup/image")
+async def lookup_image(album_id: str, request: Request):
+    """Download a cover from the matched release into the art picker (and optionally use it)."""
+    _lookup_album(album_id)
+    body = await request.json()
+    url = body.get("url") or ""
+    if not re.match(r"^https?://([a-z0-9-]+\.)*(coverartarchive\.org|archive\.org|discogs\.com)/", url) \
+            and not url.startswith(os.environ.get("TONEARM_TEST_IMAGE_BASE", "\0")):
+        raise HTTPException(400, "images can only come from Cover Art Archive or Discogs")
+    try:
+        p = await metadata.fetch_image(album_id, url, body.get("label") or "cover")
+    except metadata.LookupError_ as e:
+        raise HTTPException(502, str(e))
+    v = library.choose_art(album_id, f"file:{p}") if body.get("use") else None
+    if not body.get("use"):
+        library.rebuild_albums()
+    return {"source": f"file:{p}", "art_v": v}
+
+
+@app.get("/api/versions/{work_id}")
+def versions(work_id: str, reference: str | None = None):
+    v = library.versions(work_id, reference)
+    if not v:
+        raise HTTPException(404)
+    return v
+
+
+@app.get("/api/artists")
+def artists():
+    return library.artists()
+
+
+@app.get("/api/search")
+def search(q: str):
+    return library.search(q) if q.strip() else {"artists": [], "albums": [], "tracks": []}
+
+
+@app.get("/api/track/{track_id}")
+def track(track_id: int):
+    t = library.track(track_id)
+    if not t:
+        raise HTTPException(404)
+    return t
+
+
+@app.get("/api/track/{track_id}/peaks")
+def peaks(track_id: int):
+    p = library.peaks(track_id)
+    return {"peaks": list(p) if p else None}
+
+
+@app.get("/art/{album_id}/{version}.jpg")
+def art_versioned(album_id: str, version: str):
+    """Form used for renderers (Eversolo): .jpg path, version busts their cache."""
+    return art(album_id, "l")
+
+
+@app.get("/art/{album_id}")
+def art(album_id: str, size: str = "l"):
+    a = library._q("SELECT art_key FROM albums WHERE id=?", (album_id,))
+    key = (a[0]["art_key"] if a else None) or album_id
+    p = config.ART_DIR / (f"{key}_s.jpg" if size == "s" else f"{key}.jpg")
+    if not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p, media_type="image/jpeg", headers={
+        "Cache-Control": "public, max-age=86400",
+        "transferMode.dlna.org": "Interactive",
+        "contentFeatures.dlna.org": "DLNA.ORG_PN=JPEG_LRG;DLNA.ORG_OP=01;DLNA.ORG_FLAGS=00f00000000000000000000000000000"})
+
+
+# ---------------- media serving ----------------
+def _dlna_headers(mime: str, seekable=True):
+    flags = DLNA_FLAGS if seekable else DLNA_FLAGS.replace("OP=01", "OP=00")
+    return {"transferMode.dlna.org": "Streaming",
+            "contentFeatures.dlna.org": flags,
+            "Accept-Ranges": "bytes" if seekable else "none"}
+
+
+@app.api_route("/media/{name}", methods=["GET", "HEAD"])
+async def media(name: str, request: Request):
+    """Original files, byte for byte, with HTTP range support."""
+    try:
+        track_id = int(name.split(".")[0])
+    except ValueError:
+        raise HTTPException(404)
+    t = library.track(track_id)
+    if not t or not Path(t["path"]).exists():
+        raise HTTPException(404)
+    path = Path(t["path"])
+    ext = path.suffix.lower()
+    mime = MIME.get(ext, [mimetypes.guess_type(path.name)[0] or "application/octet-stream"])[0]
+    size = path.stat().st_size
+    headers = _dlna_headers(mime)
+    rng = request.headers.get("range")
+    start, end = 0, size - 1
+    status = 200
+    if rng and rng.startswith("bytes="):
+        a, _, b = rng[6:].split(",")[0].partition("-")
+        if a:
+            start = int(a)
+            end = int(b) if b else size - 1
+        elif b:
+            start = max(0, size - int(b))
+        end = min(end, size - 1)
+        if start > end:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+        status = 206
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    headers["Content-Length"] = str(end - start + 1)
+    if request.method == "HEAD":
+        return Response(status_code=status, headers=headers, media_type=mime)
+
+    cached = prefetch.cache.get(str(path))
+    if cached is not None and len(cached) == size:
+        async def from_ram():
+            view = memoryview(cached)[start:end + 1]
+            for i in range(0, len(view), 1 << 18):
+                yield bytes(view[i:i + (1 << 18)])
+        return StreamingResponse(from_ram(), status_code=status, headers=headers, media_type=mime)
+
+    def body():
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = f.read(min(1 << 16, left))
+                if not chunk:
+                    break
+                left -= len(chunk)
+                yield chunk
+    return StreamingResponse(body(), status_code=status, headers=headers, media_type=mime)
+
+
+@app.api_route("/transcode/{name}", methods=["GET", "HEAD"])
+async def transcode(name: str, request: Request):
+    """FLAC for renderers that can't take the original format.
+
+    PCM sources keep their rate and depth (lossless). DSD becomes 24-bit PCM at
+    DSD64 -> 176.4 kHz, DSD128+ -> 352.8 kHz.
+    """
+    track_id = int(name.split(".")[0])
+    t = library.track(track_id)
+    if not t:
+        raise HTTPException(404)
+    headers = _dlna_headers("audio/flac", seekable=False)
+    if request.method == "HEAD":
+        return Response(headers=headers, media_type="audio/flac")
+    args = [config.FFMPEG, "-nostdin", "-v", "error", "-i", t["path"], "-map", "0:a:0"]
+    if t["is_dsd"]:
+        rate = 176400 if (t["sample_rate"] or 0) <= 2822400 else 352800
+        args += ["-af", config.resample_filter(rate), "-sample_fmt", "s32",
+                 "-bits_per_raw_sample", "24"]
+    elif (t.get("bit_depth") or 16) > 16:
+        args += ["-sample_fmt", "s32", "-bits_per_raw_sample", str(min(t["bit_depth"], 24))]
+    args += ["-c:a", "flac", "-compression_level", "1", "-f", "flac", "-"]
+
+    async def body():
+        proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.DEVNULL)
+        try:
+            while True:
+                chunk = await proc.stdout.read(1 << 16)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+    return StreamingResponse(body(), headers=headers, media_type="audio/flac")
+
+
+# ---------------- zones ----------------
+@app.get("/api/zones")
+def get_zones():
+    return zones.summary()
+
+
+def _zone(zone_id: str):
+    try:
+        return zones.get(zone_id)
+    except KeyError:
+        raise HTTPException(404, "zone not found")
+
+
+@app.post("/api/zones/{zone_id}/play")
+async def zone_play(zone_id: str, request: Request):
+    """Body: {track_ids:[...]} or {album_id, shuffle?}, plus optional index and position."""
+    z = _zone(zone_id)
+    body = await request.json()
+    ids = body.get("track_ids")
+    if not ids and body.get("album_id"):
+        ids = library.album_track_ids(body["album_id"])
+    if not ids:
+        raise HTTPException(400, "nothing to play")
+    if body.get("shuffle"):
+        import random
+        random.shuffle(ids)
+    await z.play_tracks(ids, int(body.get("index", 0)), float(body.get("position", 0)))
+    return z.to_dict()
+
+
+@app.post("/api/zones/{zone_id}/control")
+async def zone_control(zone_id: str, request: Request):
+    z = _zone(zone_id)
+    body = await request.json()
+    action, value = body.get("action"), body.get("value")
+    actions = {
+        "toggle": z.toggle, "pause": z.pause, "resume": z.resume, "stop": z.stop,
+        "next": z.next, "previous": z.previous,
+    }
+    if action in actions:
+        await actions[action]()
+    elif action == "seek":
+        await z.seek(float(value))
+    elif action == "jump":
+        await z.jump(int(value))
+    elif action == "volume":
+        await z.set_volume(int(value))
+    elif action == "mute":
+        await z.set_mute(bool(value))
+    elif action == "device" and isinstance(z, AgentZone):
+        await z.select_device(str(value))
+    else:
+        raise HTTPException(400, f"unknown action {action}")
+    return z.to_dict()
+
+
+@app.post("/api/zones/{zone_id}/queue")
+async def zone_queue(zone_id: str, request: Request):
+    z = _zone(zone_id)
+    body = await request.json()
+    op = body.get("op")
+    ids = body.get("track_ids") or (library.album_track_ids(body["album_id"]) if body.get("album_id") else [])
+    if op in ("add", "next"):
+        await z.enqueue(ids, next_up=(op == "next"))
+    elif op == "remove":
+        await z.remove(int(body["index"]))
+    elif op == "move":
+        await z.move(int(body["from"]), int(body["to"]))
+    elif op == "clear":
+        await z.clear()
+    else:
+        raise HTTPException(400, f"unknown op {op}")
+    return z.to_dict()
+
+
+@app.post("/api/zones/{zone_id}/switch")
+async def zone_switch(zone_id: str, request: Request):
+    """Version A/B: swap the playing track for its counterpart in another version,
+    at the same position. Body: {track_id}."""
+    z = _zone(zone_id)
+    body = await request.json()
+    new_id = int(body["track_id"])
+    pos = z.current_position()
+    target = library.track(new_id)
+    if not target:
+        raise HTTPException(404)
+    ids = library.album_track_ids(target["album_id"])
+    await z.play_tracks(ids, ids.index(new_id), pos)
+    return z.to_dict()
+
+
+@app.get("/api/zones/{zone_id}/queue")
+def zone_queue_tracks(zone_id: str):
+    z = _zone(zone_id)
+    return {"index": z.index, "tracks": library.tracks(z.queue)}
+
+
+# ---------------- websockets ----------------
+@app.websocket("/ws")
+async def ws_ui(ws: WebSocket):
+    await ws.accept()
+    q: asyncio.Queue = asyncio.Queue(maxsize=500)
+    zones.listeners.add(q)
+    try:
+        await ws.send_json({"type": "zones", "zones": zones.summary()})
+
+        async def pump():
+            while True:
+                await ws.send_json(await q.get())
+
+        async def ticker():
+            # periodic position refresh for playing zones
+            while True:
+                await asyncio.sleep(1)
+                playing = [z.to_dict() for z in zones.zones.values() if z.state == "playing"]
+                if playing:
+                    await ws.send_json({"type": "positions",
+                                        "zones": {z["id"]: z["position"] for z in playing}})
+
+        async def drain():
+            while True:
+                await ws.receive_text()
+
+        await asyncio.gather(pump(), ticker(), drain())
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        zones.listeners.discard(q)
+
+
+@app.websocket("/ws/agent")
+async def ws_agent(ws: WebSocket):
+    await ws.accept()
+    zone: AgentZone | None = None
+    try:
+        hello = json.loads(await ws.receive_text())
+        if hello.get("type") != "hello" or not hello.get("agent_id"):
+            await ws.close(code=4000)
+            return
+        zid = "agent:" + hello["agent_id"]
+        old = zones.zones.get(zid)
+        if isinstance(old, AgentZone):
+            # reconnect: keep the queue
+            old.ws, old.online, zone = ws, True, old
+            zone.name = hello.get("name") or zone.name
+        else:
+            zone = AgentZone(hello["agent_id"], hello.get("name") or "Windows PC", ws, library, zones.notify)
+            zones.add(zone)
+        await zone.on_message({"type": "devices", "devices": hello.get("devices", []),
+                               "device": hello.get("device")})
+        log.info("agent connected: %s", zone.name)
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            if msg.get("text"):
+                await zone.on_message(json.loads(msg["text"]))
+    except (WebSocketDisconnect, RuntimeError, json.JSONDecodeError):
+        pass
+    finally:
+        if zone:
+            await zone.close()
+            zone.state = "stopped"
+            zones.notify(zone)
+            log.info("agent disconnected: %s", zone.name)
+
+
+# ---------------- web app ----------------
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.get("/")
+def index():
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+def main():
+    import uvicorn
+    print(f"\nTonearm is running. Open http://{lan_ip()}:{config.HTTP_PORT} on any device on your network.\n"
+          f"Music: {', '.join(map(str, config.MUSIC_DIRS))}\nData:  {config.DATA_DIR}\n")
+    uvicorn.run(app, host="0.0.0.0", port=config.HTTP_PORT, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

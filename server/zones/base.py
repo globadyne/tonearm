@@ -1,0 +1,202 @@
+"""Zone: a playback endpoint with its own queue and transport state."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Callable
+
+log = logging.getLogger("tonearm.zone")
+
+
+class Zone:
+    kind = "base"
+    native_dsd = False
+
+    def __init__(self, zone_id: str, name: str, library, notify: Callable[["Zone"], None]):
+        self.id = zone_id
+        self.name = name
+        self.library = library
+        self._notify = notify
+        self.queue: list[int] = []
+        self.index = 0
+        self.state = "stopped"          # stopped | playing | paused | buffering
+        self.position = 0.0
+        self._pos_anchor: tuple[float, float] | None = None  # (wall time, position) while playing
+        self.volume: int | None = None     # 0-100; None = unknown; -1 = fixed (no control)
+        self.muted = False
+        self.signal_path: dict | None = None
+        self.online = True
+        self.error: str | None = None
+        self.details: dict = {}
+
+    # ----- helpers -----
+    def notify(self):
+        self._notify(self)
+
+    def track_at(self, i: int) -> dict | None:
+        if 0 <= i < len(self.queue):
+            return self.library.track(self.queue[i])
+        return None
+
+    def set_position(self, pos: float, playing: bool | None = None):
+        self.position = max(0.0, pos)
+        playing = self.state == "playing" if playing is None else playing
+        self._pos_anchor = (time.monotonic(), self.position) if playing else None
+
+    def current_position(self) -> float:
+        if self._pos_anchor and self.state == "playing":
+            t0, p0 = self._pos_anchor
+            return p0 + (time.monotonic() - t0)
+        return self.position
+
+    def to_dict(self) -> dict:
+        cur = self.track_at(self.index)
+        return {
+            "id": self.id, "name": self.name, "kind": self.kind,
+            "native_dsd": self.native_dsd, "online": self.online,
+            "state": self.state, "position": round(self.current_position(), 2),
+            "index": self.index, "queue": self.queue, "volume": self.volume, "muted": self.muted,
+            "now_playing": cur, "signal_path": self.signal_path,
+            "error": self.error, "details": self.details,
+        }
+
+    # ----- queue operations (shared) -----
+    async def play_tracks(self, track_ids: list[int], start_index: int = 0, start_pos: float = 0.0):
+        self.queue = list(track_ids)
+        self.index = max(0, min(start_index, len(self.queue) - 1))
+        await self.start(self.index, start_pos)
+
+    async def enqueue(self, track_ids: list[int], next_up: bool = False):
+        if next_up and self.queue:
+            at = self.index + 1
+            self.queue[at:at] = track_ids
+        else:
+            self.queue.extend(track_ids)
+        await self.queue_changed()
+        if self.state == "stopped" and len(self.queue) == len(track_ids):
+            await self.start(0, 0)
+        self.notify()
+
+    async def remove(self, qi: int):
+        if not (0 <= qi < len(self.queue)) or qi == self.index:
+            return
+        del self.queue[qi]
+        if qi < self.index:
+            self.index -= 1
+        await self.queue_changed()
+        self.notify()
+
+    async def move(self, src: int, dst: int):
+        if not (0 <= src < len(self.queue)) or not (0 <= dst < len(self.queue)):
+            return
+        cur_id = self.queue[self.index]
+        tid = self.queue.pop(src)
+        self.queue.insert(dst, tid)
+        self.index = self.queue.index(cur_id) if src != self.index else dst
+        await self.queue_changed()
+        self.notify()
+
+    async def clear(self):
+        await self.stop()
+        self.queue, self.index = [], 0
+        self.notify()
+
+    async def next(self):
+        if self.index + 1 < len(self.queue):
+            await self.start(self.index + 1, 0)
+
+    async def previous(self):
+        if self.current_position() > 3 or self.index == 0:
+            await self.seek(0)
+        else:
+            await self.start(self.index - 1, 0)
+
+    async def jump(self, qi: int):
+        if 0 <= qi < len(self.queue):
+            await self.start(qi, 0)
+
+    async def toggle(self):
+        if self.state == "playing":
+            await self.pause()
+        elif self.state == "paused":
+            await self.resume()
+        elif self.queue:
+            await self.start(self.index, self.position)
+
+    # ----- implemented by endpoint types -----
+    async def start(self, index: int, position: float):
+        raise NotImplementedError
+
+    async def pause(self):
+        raise NotImplementedError
+
+    async def resume(self):
+        raise NotImplementedError
+
+    async def stop(self):
+        raise NotImplementedError
+
+    async def seek(self, position: float):
+        await self.start(self.index, position)
+
+    async def set_volume(self, volume: int):
+        pass
+
+    async def set_mute(self, muted: bool):
+        pass
+
+    async def queue_changed(self):
+        """Called after queue edits; endpoints that pre-load the next track refresh it."""
+
+    async def close(self):
+        await self.stop()
+
+
+class ZoneManager:
+    def __init__(self, library):
+        self.library = library
+        self.zones: dict[str, Zone] = {}
+        self.listeners: set[asyncio.Queue] = set()
+        self.discovery_tasks: list[asyncio.Task] = []
+        self._warmed: dict[str, tuple] = {}
+        self.on_track_change = None
+
+    def notify(self, zone: Zone):
+        key = (zone.index, tuple(zone.queue[zone.index:zone.index + 3]))
+        if self._warmed.get(zone.id) != key and zone.queue:
+            self._warmed[zone.id] = key
+            from ..prefetch import warm
+            warm(zone)
+            if self.on_track_change:
+                self.on_track_change(zone)
+        msg = {"type": "zone", "zone": zone.to_dict()}
+        for q in list(self.listeners):
+            try:
+                q.put_nowait(msg)
+            except asyncio.QueueFull:
+                pass
+
+    def broadcast(self, msg: dict):
+        for q in list(self.listeners):
+            try:
+                q.put_nowait(msg)
+            except asyncio.QueueFull:
+                pass
+
+    def add(self, zone: Zone):
+        self.zones[zone.id] = zone
+        self.broadcast({"type": "zones", "zones": self.summary()})
+
+    def remove(self, zone_id: str):
+        self.zones.pop(zone_id, None)
+        self.broadcast({"type": "zones", "zones": self.summary()})
+
+    def summary(self):
+        return [z.to_dict() for z in self.zones.values()]
+
+    def get(self, zone_id: str) -> Zone:
+        z = self.zones.get(zone_id)
+        if not z:
+            raise KeyError(zone_id)
+        return z

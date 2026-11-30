@@ -1,0 +1,37 @@
+{
+ "status": "ok",
+ "results": [
+  {
+   "id": "acoustid-1",
+   "score": 0.96,
+   "recordings": [
+    {
+     "id": "rec1",
+     "title": "Little Lulu",
+     "duration": 235,
+     "releasegroups": [
+      {
+       "id": "2c42a245-69b2-3294-912f-0f2430904b80",
+       "title": "Trio 64",
+       "type": "Album",
+       "releases": [
+        {
+         "id": "506c0487-f4a6-439d-8db8-ab53026d3865",
+         "title": "Trio 64",
+         "country": "JP",
+         "date": {
+          "year": 2012,
+          "month": 7,
+          "day": 25
+         },
+         "track_count": 8,
+         "medium_count": 1
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
