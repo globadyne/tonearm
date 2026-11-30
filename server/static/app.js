@@ -201,6 +201,8 @@ async function renderTransport() {
   const playing = z?.state === "playing" || z?.state === "buffering";
   $("#b-play use").setAttribute("href", playing ? "#i-pause" : "#i-play");
   $("#b-play").setAttribute("aria-label", playing ? "Pause" : "Play");
+  const npPlay = $("#np-play");
+  if (npPlay) { npPlay.querySelector("use").setAttribute("href", playing ? "#i-pause" : "#i-play"); npPlay.setAttribute("aria-label", playing ? "Pause" : "Play"); }
   const sp = z?.signal_path;
   $("#t-q").innerHTML = sp ? `<span class="lamp ${esc(sp.quality)}"></span>${esc(qualityLabel(sp.quality))}` : "";
   renderVolume($("#t-vol"), z);
@@ -219,7 +221,7 @@ function renderPosition() {
   drawWave(c, t ? S.peaks.get(t.id) : null, dur ? pos / dur : 0);
   const big = $("#np-wave");
   if (big) drawWave(big, t ? S.peaks.get(t.id) : null, dur ? pos / dur : 0);
-  const npPos = $("#np-pos"); if (npPos) npPos.textContent = `${time(pos)} / ${time(dur)}`;
+  const npPos = $("#np-pos"); if (npPos) { npPos.textContent = time(pos); $("#np-dur").textContent = time(dur); }
 }
 // smooth local clock between server position updates
 setInterval(() => {
@@ -234,7 +236,7 @@ let volDragging = false;
 function renderVolume(box, z) {
   if (!box) return;
   if (!z || z.volume == null || z.volume < 0) {
-    box.innerHTML = z && z.kind === "agent" ? `<span class="faint" style="font-size:13px">Volume on your DAC</span>` : "";
+    box.innerHTML = z && z.kind === "agent" ? `<span class="faint small">Volume on your DAC</span>` : "";
     box.dataset.zone = "";
     return;
   }
@@ -558,7 +560,12 @@ async function railStats() {
 }
 
 /* ---------------- views ---------------- */
+// close open overflow menus on an outside click or Escape
+document.addEventListener("click", (e) => document.querySelectorAll("details.menu[open]").forEach((m) => { if (!m.contains(e.target)) m.open = false; }));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") document.querySelectorAll("details.menu[open]").forEach((m) => m.open = false); });
+
 function setNav(name) {
+  document.body.classList.toggle("on-now", name === "now");   // the big player replaces the bar
   document.querySelectorAll("[data-nav]").forEach((a) =>
     a.dataset.nav === name ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
 }
@@ -658,42 +665,53 @@ async function renderAlbum(id) {
       <td class="r">${time(t.duration)}</td></tr>`;
   }).join("");
   const folders = (a.folders || "").split("\n").filter(Boolean);
+  const provBits = [c.source_media, c.mastering?.engineer && `mastered by ${c.mastering.engineer}`,
+    c.pressing?.catalog, c.transfer?.by && `transfer by ${c.transfer.by}`].filter(Boolean);
   view.innerHTML = `
     <div class="album-head">
-      <div class="cover-wrap">${cover(a, "l")}<button class="btn ghost change-art" id="a-art">Change cover</button></div>
-      <div>
+      <div class="cover-wrap">${cover(a, "l")}</div>
+      <div class="album-info">
         <h1>${esc(a.title)}</h1>
-        <div style="font-size:20px;margin-top:6px"><a href="#/artist/${encodeURIComponent(a.artist_key || a.album_artist)}">${esc(a.album_artist)}</a></div>
+        <div class="album-artist"><a href="#/artist/${encodeURIComponent(a.artist_key || a.album_artist)}">${esc(a.album_artist)}</a></div>
         <div class="facts">
           ${fmtChip(a.best_format)}
-          ${a.year ? `<span>Released <b>${a.year}</b></span>` : ""}
-          ${a.original_year && a.original_year !== a.year ? `<span>Original <b>${a.original_year}</b></span>` : ""}
-          ${a.label ? `<span>Label <b>${esc(a.label)}</b></span>` : ""}
-          ${a.catalog ? `<span>Cat. <b>${esc(a.catalog)}</b></span>` : ""}
-          ${a.dr != null ? `<span>Album <b>DR${a.dr}</b></span>` : ""}
-          <span><b>${a.track_count}</b> ${a.track_count === 1 ? "track" : "tracks"}, ${time(a.duration)}</span>
+          ${a.year ? `<span>${a.year}${a.original_year && a.original_year !== a.year ? ` <span class="faint">(orig. ${a.original_year})</span>` : ""}</span>` : ""}
+          ${a.label ? `<span>${esc(a.label)}${a.catalog ? ` <span class="faint">${esc(a.catalog)}</span>` : ""}</span>` : a.catalog ? `<span>${esc(a.catalog)}</span>` : ""}
+          ${a.dr != null ? `<span>DR${a.dr}</span>` : ""}
+          <span>${pl(a.track_count, "track")}, ${time(a.duration)}</span>
         </div>
         ${lineageHTML(c.lineage)}
         <div class="actions">
           <button class="btn primary" id="a-play"><svg class="icon"><use href="#i-play"/></svg>Play</button>
           <button class="btn" id="a-next">Play next</button>
           <button class="btn" id="a-add">Add to queue</button>
-          ${a.versions > 1 ? `<a class="btn" href="#/work/${encodeURIComponent(a.work_id)}"><svg class="icon"><use href="#i-vers"/></svg>Compare ${a.versions} versions</a>` : ""}
-          <button class="btn ghost" id="a-verify">Verify integrity</button>
-          <button class="btn ghost" id="a-lookup">Find release</button>
+          ${a.versions > 1 ? `<a class="btn" href="#/work/${encodeURIComponent(a.work_id)}"><svg class="icon"><use href="#i-vers"/></svg>${a.versions} versions</a>` : ""}
+          <details class="menu">
+            <summary class="btn ghost" aria-label="More actions"><svg class="icon"><use href="#i-more"/></svg></summary>
+            <div class="menu-pop" role="menu">
+              <button role="menuitem" id="a-lookup">Find release…</button>
+              <button role="menuitem" id="a-art">Change cover…</button>
+              <button role="menuitem" id="a-verify">Verify integrity</button>
+            </div>
+          </details>
         </div>
       </div>
     </div>
     <table class="tracks" aria-label="Tracks"><tbody>${rows}</tbody></table>
 
-    <h2>Provenance</h2>
-    <form class="panel prov" id="prov">${provForm(c)}</form>
+    <details class="drawer" id="prov-drawer">
+      <summary><span class="d-title">Provenance</span><span class="d-sum">${esc(provBits.join(" · ") || "Add source, mastering, pressing and transfer details")}</span></summary>
+      <form class="prov" id="prov">${provForm(c)}</form>
+    </details>
+    <details class="drawer">
+      <summary><span class="d-title">Files and location</span><span class="d-sum">${pl(folders.length, "folder")}${a.sidecars ? `, ${pl(a.sidecars, "extra file")}` : ""}</span></summary>
+      <ul class="list">${folders.map((f) => `<li><span class="grow" style="overflow-wrap:anywhere">${esc(f)}</span></li>`).join("")}</ul>
+      ${folders.length > 1 ? `<p class="faint small">This release is spread across ${folders.length} folders and has been assembled from its tags.</p>` : ""}
+      ${a.sidecars ? `<div id="sidecars" class="muted">Loading…</div>` : ""}
+    </details>`;
 
-    ${a.sidecars ? `<h2>Files with this release</h2><div id="sidecars" class="muted">Loading…</div>` : ""}
-    <h2>Location</h2>
-    <ul class="list">${folders.map((f) => `<li><span class="grow" style="overflow-wrap:anywhere">${esc(f)}</span></li>`).join("")}</ul>
-    ${folders.length > 1 ? `<p class="faint" style="margin-top:8px">This release is spread across ${folders.length} folders and has been assembled from its tags.</p>` : ""}`;
-
+  const menu = view.querySelector("details.menu");
+  menu.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => menu.open = false));
   view.querySelectorAll("tr[data-track]").forEach((tr) => tr.onclick = () => play({ album_id: a.id, index: +tr.dataset.i }));
   $("#a-play").onclick = () => play({ album_id: a.id });
   $("#a-next").onclick = async () => { await queueOp({ op: "next", album_id: a.id }); toast("Playing next"); };
@@ -724,9 +742,9 @@ function provForm(c) {
       <label class="field">Played back for this transfer<select name="source_media">${opt(c.source_media)}</select></label>
       <div class="field">Lineage, earliest generation first
         <div id="chain">${steps.map((s, i) => chainRow(s, i)).join("")}</div>
-        <button type="button" class="btn ghost" id="add-step" style="justify-self:start">Add generation</button>
+        <button type="button" class="btn ghost small-btn" id="add-step">Add generation</button>
       </div>
-      ${c.detected_media ? `<p class="faint" style="font-size:14px">Detected from tags and folder names: ${esc(c.detected_media)}</p>` : ""}
+      ${c.detected_media ? `<p class="faint small">Detected from tags and folder names: ${esc(c.detected_media)}</p>` : ""}
       <label class="check"><input type="checkbox" name="preferred" ${c.preferred ? "checked" : ""}> Preferred version of this work</label>
     </fieldset>
     <fieldset>
@@ -751,9 +769,9 @@ function provForm(c) {
     <fieldset style="grid-column:1/-1">
       <label class="field">Notes<textarea name="notes">${esc(c.notes)}</textarea></label>
       <label class="field">Reference link<input type="url" name="reference" value="${esc(c.reference)}" placeholder="Seller or label page, Discogs entry, forum thread"></label>
-      ${c.reference && /^https?:\/\//.test(c.reference) ? `<a class="faint" style="font-size:14px;overflow-wrap:anywhere" href="${esc(c.reference)}" target="_blank" rel="noopener">${esc(c.reference)}</a>` : ""}
-      <div style="display:flex;gap:12px;align-items:center"><button class="btn primary" type="submit">Save provenance</button><span class="saved" id="saved" role="status"></span></div>
-      <p class="faint" style="font-size:14px">Stored in Tonearm's database. Your music files are never modified.</p>
+      ${c.reference && /^https?:\/\//.test(c.reference) ? `<a class="faint small" style="overflow-wrap:anywhere" href="${esc(c.reference)}" target="_blank" rel="noopener">${esc(c.reference)}</a>` : ""}
+      <div class="save-row"><button class="btn primary" type="submit">Save</button><span class="saved" id="saved" role="status"></span>
+        <span class="faint small">Stored in Tonearm's database. Your music files are never modified.</span></div>
     </fieldset>`;
 }
 function chainRow(s, i) {
@@ -965,28 +983,44 @@ async function renderNow() {
   }
   const sp = z.signal_path || {};
   const album = await api(`/api/album/${encodeURIComponent(t.album_id)}`).catch(() => null);
-  const errBox = z.error ? `<p class="lk-err" style="font-size:15px">${esc(z.error)}</p>` : "";
+  const errBox = z.error ? `<p class="lk-err np-err">${esc(z.error)}</p>` : "";
   const qcol = { "bit-perfect": "var(--amber)", lossless: "var(--paper)", converted: "var(--rose)" }[sp.quality] || "var(--faint)";
+  const playing = z.state === "playing" || z.state === "buffering";
   view.innerHTML = `<div class="np">
-    <div>${album ? cover(album, "l") : ""}</div>
-    <div>
+    <div class="np-art">${album ? cover(album, "l") : ""}</div>
+    <div class="np-main">
       <h1 class="np-title">${esc(t.title)}</h1>
-      <div style="font-size:20px;margin-top:6px">${esc(t.artist)}</div>
-      <div class="muted" style="margin-top:2px;display:flex;gap:14px;flex-wrap:wrap"><a href="#/album/${encodeURIComponent(t.album_id)}">${esc(t.album)}</a>${album?.versions > 1 ? `<a href="#/work/${encodeURIComponent(album.work_id)}">Compare ${album.versions} versions</a>` : ""}</div>
+      <div class="np-artist">${esc(t.artist)}</div>
+      <div class="np-album"><a href="#/album/${encodeURIComponent(t.album_id)}">${esc(t.album)}</a>${album?.versions > 1 ? `<a href="#/work/${encodeURIComponent(album.work_id)}">${album.versions} versions</a>` : ""}</div>
       ${album ? lineageHTML(album.curation.lineage) : ""}
       ${errBox}
       <canvas class="big-wave" id="np-wave" aria-label="Seek" role="slider" tabindex="0"></canvas>
-      <div class="muted" id="np-pos" style="margin-top:6px"></div>
-      <div class="volbox" id="np-vol" style="margin-top:14px"></div>
-      <h2>Signal path</h2>
-      <div class="quality" style="color:${qcol}"><span class="lamp ${esc(sp.quality)}"></span>${esc(qualityLabel(sp.quality))}</div>
-      <div class="signal" style="--quality:${qcol}">
-        <div class="node"><span>${esc(sp.source || t.format)}<small>Source file</small></span></div>
-        ${(sp.steps || []).map((s) => `<div class="node"><span>${esc(s)}</span></div>`).join("")}
-        <div class="node"><span>${esc(sp.output || z.name)}<small>${esc(z.name)}</small></span></div>
+      <div class="np-times"><span id="np-pos"></span><span id="np-dur"></span></div>
+      <div class="np-ctl">
+        <button id="np-prev" aria-label="Previous"><svg class="icon"><use href="#i-prev"/></svg></button>
+        <button id="np-play" class="play" aria-label="${playing ? "Pause" : "Play"}"><svg class="icon"><use href="${playing ? "#i-pause" : "#i-play"}"/></svg></button>
+        <button id="np-next" aria-label="Next"><svg class="icon"><use href="#i-next"/></svg></button>
       </div>
+      <div class="np-foot">
+        <button class="np-zone" id="np-zone"><svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg><span>${esc(z.name)}</span></button>
+        <div class="volbox" id="np-vol"></div>
+      </div>
+      <details class="drawer np-signal" ${store.get("np-signal", false) ? "open" : ""}>
+        <summary><span class="d-title quality" style="color:${qcol}"><span class="lamp ${esc(sp.quality)}"></span>${esc(qualityLabel(sp.quality) || "Signal path")}</span><span class="d-sum">${esc(sp.output || "")}</span></summary>
+        <div class="signal" style="--quality:${qcol}">
+          <div class="node"><span>${esc(sp.source || t.format)}<small>Source file</small></span></div>
+          ${(sp.steps || []).map((s) => `<div class="node"><span>${esc(s)}</span></div>`).join("")}
+          <div class="node"><span>${esc(sp.output || z.name)}<small>${esc(z.name)}</small></span></div>
+        </div>
+      </details>
     </div></div>`;
   bindScrub($("#np-wave"), () => zone()?.now_playing?.duration);
+  $("#np-play").onclick = () => control("toggle");
+  $("#np-prev").onclick = () => control("previous");
+  $("#np-next").onclick = () => control("next");
+  $("#np-zone").onclick = () => openZones();
+  const sig = view.querySelector(".np-signal");
+  sig.addEventListener("toggle", () => store.set("np-signal", sig.open));
   renderVolume($("#np-vol"), z);
   await peaksFor(t.id);
   renderPosition();
