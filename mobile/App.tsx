@@ -5,6 +5,7 @@ import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-
 import { useFonts, Barlow_400Regular, Barlow_500Medium, Barlow_600SemiBold } from "@expo-google-fonts/barlow";
 import { BarlowCondensed_600SemiBold } from "@expo-google-fonts/barlow-condensed";
 import { connectLive, probe } from "./src/api";
+import { startPhonePlayer } from "./src/phonePlayer";
 import { NavProvider, Tab, useNav } from "./src/nav";
 import { getState, loadSaved, setState, useStore } from "./src/store";
 import { Icon, T, ThemeProvider, useTheme } from "./src/ui";
@@ -103,6 +104,7 @@ function Offline() {
 function Main() {
   const t = useTheme();
   const server = useStore((s) => s.server);
+  useEffect(() => { if (server) startPhonePlayer(); }, [server]);
   const [zonesOpen, setZonesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const openZones = useCallback(() => setZonesOpen(true), []);

@@ -19,11 +19,12 @@ type State = {
   theme: string;
   peaks: Record<number, number[] | null>;
   libraryVersion: number;         // bumps when a scan finishes
+  phoneZoneId: string | null;     // this phone's own zone, when it's offered as a player
 };
 
 let state: State = {
   server: null, serverName: null, connected: false, zones: {}, zoneId: null,
-  theme: "dark", peaks: {}, libraryVersion: 0,
+  theme: "dark", peaks: {}, libraryVersion: 0, phoneZoneId: null,
 };
 const listeners = new Set<() => void>();
 

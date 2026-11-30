@@ -11,7 +11,7 @@ import { Button, Chip, Cover, Faint, Icon, Lineage, Muted, T, time, useTheme, Wa
 const tap = () => Haptics.selectionAsync().catch(() => {});
 
 export function zoneIcon(kind?: string): any {
-  return kind === "airplay" ? "tv-outline" : kind === "agent" ? "desktop-outline" : "radio-outline";
+  return kind === "airplay" ? "tv-outline" : kind === "agent" ? "desktop-outline" : kind === "phone" ? "phone-portrait-outline" : "radio-outline";
 }
 
 /** Volume for zones Tonearm controls (Eversolo over DLNA, AirPlay). */
@@ -21,7 +21,8 @@ export function Volume({ zone }: { zone: Zone }) {
   const w = useRef(1);
   const timer = useRef<any>(null);
   if (zone.volume == null || zone.volume < 0) {
-    return zone.kind === "agent" ? <Faint size={13}>Volume on your DAC</Faint> : null;
+    return zone.kind === "agent" ? <Faint size={13}>Volume on your DAC</Faint>
+      : zone.kind === "phone" ? <Faint size={13}>Volume on the phone</Faint> : null;
   }
   const v = drag ?? zone.volume;
   const send = (n: number) => { clearTimeout(timer.current); timer.current = setTimeout(() => control("volume", n), 120); };

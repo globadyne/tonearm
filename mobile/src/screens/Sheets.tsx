@@ -3,6 +3,7 @@ import React from "react";
 import { Modal, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { control, disconnectLive, selectZone } from "../api";
+import { phonePlayerEnabled, phonePlayerSupported, setPhonePlayerEnabled } from "../phonePlayer";
 import { currentZone, saveServer, saveTheme, setState, useStore, Zone } from "../store";
 import { THEMES } from "../theme";
 import { Faint, Icon, Muted, T, useTheme } from "../ui";
@@ -32,6 +33,7 @@ function zoneSubtitle(z: Zone) {
   const parts: string[] = [];
   if (z.kind === "upnp") parts.push(z.details?.model || "DLNA renderer", z.native_dsd ? "native DSD" : "PCM only");
   if (z.kind === "airplay") parts.push("AirPlay, up to 16/44.1");
+  if (z.kind === "phone") parts.push("Phone: headphones or Bluetooth");
   if (z.kind === "agent") {
     const d = z.details?.dsd_rates;
     parts.push("Tonearm Agent", d?.length ? `native DSD up to DSD${Math.round(Math.max(...d) / 44100)}` : "bit-perfect");
@@ -44,6 +46,7 @@ export function ZoneSheet({ visible, onClose }: { visible: boolean; onClose: () 
   const t = useTheme();
   const zones = useStore((s) => s.zones);
   const cur = useStore((s) => currentZone(s));
+  const mine = useStore((s) => s.phoneZoneId);
   const list = Object.values(zones).sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
   return (
     <Sheet visible={visible} onClose={onClose} title="Play on">
@@ -54,7 +57,7 @@ export function ZoneSheet({ visible, onClose }: { visible: boolean; onClose: () 
             style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 12, padding: 12, borderRadius: 10, backgroundColor: sel || pressed ? t.surface2 : "transparent", opacity: z.online ? 1 : 0.6 })}>
             <Icon name={zoneIcon(z.kind)} color={sel ? t.accent : t.text} />
             <View style={{ flex: 1 }}>
-              <T weight="semibold">{z.name}</T>
+              <T weight="semibold">{z.name}{z.id === mine ? " (this phone)" : ""}</T>
               <T size={13} color={!z.online || z.error ? t.rose : t.faint} numberOfLines={2}>{zoneSubtitle(z)}</T>
             </View>
             {sel ? <Icon name="checkmark" color={t.accent} /> : null}
@@ -84,6 +87,8 @@ export function ZoneSheet({ visible, onClose }: { visible: boolean; onClose: () 
 
 export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose: () => void }) {
   const t = useTheme();
+  const [asPlayer, setAsPlayer] = React.useState(true);
+  React.useEffect(() => { phonePlayerEnabled().then(setAsPlayer); }, [visible]);
   const server = useStore((s) => s.server);
   const name = useStore((s) => s.serverName);
   const connected = useStore((s) => s.connected);
@@ -99,6 +104,17 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
           <T size={14}>Change server</T>
         </Pressable>
       </View>
+      {phonePlayerSupported ? (
+        <Pressable onPress={() => { const v = !asPlayer; setAsPlayer(v); setPhonePlayerEnabled(v); }}
+          accessibilityRole="switch" accessibilityState={{ checked: asPlayer }}
+          style={{ flexDirection: "row", alignItems: "center", gap: 12, padding: 12 }}>
+          <Icon name={asPlayer ? "checkbox" : "square-outline"} color={asPlayer ? t.accent : t.faint} />
+          <View style={{ flex: 1 }}>
+            <T weight="semibold">Use this phone as a player</T>
+            <Muted size={13}>Offer this phone in "Play on", for headphones and Bluetooth.</Muted>
+          </View>
+        </Pressable>
+      ) : null}
       <View style={{ padding: 12, gap: 8 }}>
         <Faint size={13}>Appearance</Faint>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>

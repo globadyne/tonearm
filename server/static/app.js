@@ -52,7 +52,7 @@ const lineageHTML = (steps) => {
 /* ---------------- zones & transport ---------------- */
 const zone = () => S.zones[S.zoneId] || null;
 
-function zoneIcon(kind) { return kind === "airplay" ? "i-tv" : kind === "agent" ? "i-pc" : "i-speaker"; }
+function zoneIcon(kind) { return kind === "airplay" ? "i-tv" : kind === "agent" ? "i-pc" : kind === "phone" ? "i-phone" : "i-speaker"; }
 
 function renderZoneButton() {
   const z = zone();
@@ -101,6 +101,7 @@ function zoneSubtitle(z) {
   if (z.error) return `<span class="off">${esc(z.error)}</span>`;
   if (z.kind === "upnp") parts.push(z.details?.model || "DLNA renderer", z.native_dsd ? "native DSD" : "PCM only", z.details?.gapless === false ? "gaps between tracks" : "gapless");
   if (z.kind === "airplay") parts.push("AirPlay, up to 16/44.1");
+  if (z.kind === "phone") parts.push("Phone app, headphones or Bluetooth");
   if (z.kind === "agent") {
     const d = z.details?.dsd_rates;
     parts.push("Tonearm Agent", d?.length ? `bit-perfect, native DSD up to DSD${Math.round(Math.max(...d) / 44100)}` : "bit-perfect, DSD via DoP");
@@ -236,7 +237,8 @@ let volDragging = false;
 function renderVolume(box, z) {
   if (!box) return;
   if (!z || z.volume == null || z.volume < 0) {
-    box.innerHTML = z && z.kind === "agent" ? `<span class="faint small">Volume on your DAC</span>` : "";
+    box.innerHTML = z && z.kind === "agent" ? `<span class="faint small">Volume on your DAC</span>`
+      : z && z.kind === "phone" ? `<span class="faint small">Volume on the phone</span>` : "";
     box.dataset.zone = "";
     return;
   }

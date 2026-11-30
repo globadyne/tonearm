@@ -852,6 +852,123 @@ async def ws_agent(ws: WebSocket):
             log.info("agent disconnected: %s", zone.name)
 
 
+@app.websocket("/ws/phone")
+async def ws_phone(ws: WebSocket):
+    """A phone running the Tonearm app, offered as a zone (headphones, Bluetooth)."""
+    from .zones.phone import PhoneZone
+    await ws.accept()
+    zone = None
+    try:
+        hello = json.loads(await ws.receive_text())
+        if hello.get("type") != "hello" or not hello.get("device_id"):
+            await ws.close(code=4000)
+            return
+        zid = "phone:" + str(hello["device_id"])[:40]
+        old = zones.zones.get(zid)
+        if isinstance(old, PhoneZone):
+            old.ws, old.online, zone = ws, True, old
+            old.name = hello.get("name") or old.name
+        else:
+            zone = PhoneZone(str(hello["device_id"])[:40], hello.get("name") or "Phone",
+                             hello.get("platform") or "android", ws, library, zones.notify)
+            zone._warm = phone_cache.warm
+            zones.add(zone)
+        zone.notify()
+        log.info("phone connected: %s", zone.name)
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            if msg.get("text"):
+                await zone.on_message(json.loads(msg["text"]))
+    except (WebSocketDisconnect, RuntimeError, json.JSONDecodeError):
+        pass
+    finally:
+        if zone and zone.ws is ws:
+            zone.online = False
+            if zone.state == "buffering":
+                zone.state = "stopped"
+            zones.notify(zone)
+            log.info("phone disconnected: %s", zone.name)
+
+
+class PhoneCache:
+    """FLAC conversions for phones (DSD and formats phones can't play), kept on
+    disk so the phone can seek in them. Recently used files stay, up to ~3 GB."""
+
+    LIMIT = 3 << 30
+
+    def __init__(self):
+        self.dir = config.DATA_DIR / "cache" / "phone"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.jobs: dict[int, asyncio.Task] = {}
+
+    def path(self, t: dict) -> Path:
+        return self.dir / f"{t['id']}-{int(t.get('mtime') or 0)}.flac"
+
+    async def get(self, t: dict) -> Path:
+        p = self.path(t)
+        if p.exists():
+            os.utime(p)
+            return p
+        job = self.jobs.get(t["id"])
+        if not job or job.done():
+            job = self.jobs[t["id"]] = asyncio.create_task(self._make(t, p))
+        await asyncio.shield(job)
+        return p
+
+    async def _make(self, t: dict, p: Path):
+        tmp = p.with_suffix(".part")
+        args = [config.FFMPEG, "-nostdin", "-v", "error", "-y", "-i", t["path"], "-map", "0:a:0", "-ac", "2"]
+        if t.get("is_dsd"):
+            # 24/88.2: more than the phone's own output and Bluetooth can carry
+            args += ["-af", config.resample_filter(88200), "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+        elif (t.get("sample_rate") or 0) > 192000:
+            args += ["-af", config.resample_filter(96000 if t["sample_rate"] % 48000 == 0 else 88200),
+                     "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+        elif (t.get("bit_depth") or 16) > 16:
+            args += ["-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+        args += ["-c:a", "flac", "-compression_level", "2", "-f", "flac", str(tmp)]
+        proc = await asyncio.create_subprocess_exec(*args, stderr=asyncio.subprocess.DEVNULL)
+        await proc.wait()
+        if proc.returncode != 0 or not tmp.exists():
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"conversion failed for {t['path']}")
+        tmp.replace(p)
+        self._trim()
+
+    def _trim(self):
+        files = sorted(self.dir.glob("*.flac"), key=lambda f: f.stat().st_mtime)
+        total = sum(f.stat().st_size for f in files)
+        while files and total > self.LIMIT:
+            f = files.pop(0)
+            total -= f.stat().st_size
+            f.unlink(missing_ok=True)
+
+    def warm(self, tracks: list[dict], platform: str):
+        """Convert the next few tracks ahead of time, so they start instantly."""
+        from .zones.phone import phone_delivery
+        for t in tracks:
+            if phone_delivery(t, platform)[1] and not self.path(t).exists() and t["id"] not in self.jobs:
+                self.jobs[t["id"]] = asyncio.create_task(self._make(t, self.path(t)))
+
+
+phone_cache = PhoneCache()
+
+
+@app.api_route("/phone/{name}", methods=["GET", "HEAD"])
+async def phone_file(name: str, request: Request):
+    """A track converted to FLAC for a phone, served with range requests (seekable)."""
+    t = library.track(int(name.split(".")[0]))
+    if not t:
+        raise HTTPException(404)
+    try:
+        p = await phone_cache.get(t)
+    except Exception as e:
+        raise HTTPException(500, str(e))
+    return FileResponse(p, media_type="audio/flac")
+
+
 # ---------------- web app ----------------
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 # The phone app's web build (mobile/dist), so it also runs in a phone's browser at /app
