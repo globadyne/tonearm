@@ -1480,6 +1480,23 @@ function watchProgress(el, opts) {
   tick();
 }
 
+/* In the Mac/Windows app's own window: which library server it uses */
+async function renderAppServer() {
+  const el = $("#app-server");
+  const desk = window.pywebview?.api?.app_info;
+  if (!el || !desk) return;
+  const info = await window.pywebview.api.app_info();
+  el.hidden = false;
+  el.innerHTML = `<h2 style="margin-top:0">Library server</h2>
+    <p class="muted" style="margin:0 0 8px">This app uses the library on <b>${esc(info.label)}</b>${info.server === "local" ? ", which it runs itself" : ""}.</p>
+    <div class="actions"><button class="btn" id="app-server-change">Change library server…</button></div>`;
+  $("#app-server-change").onclick = async () => {
+    const r = await window.pywebview.api.choose_server();
+    if (r) renderAppServer();
+  };
+}
+window.addEventListener("pywebviewready", () => { if (location.hash.startsWith("#/settings")) renderAppServer(); });
+
 async function renderSettings() {
   setNav("settings");
   const cur = store.get("theme", null);
@@ -1488,6 +1505,7 @@ async function renderSettings() {
   const L = st.library, sc = st.scan, an = st.analysis;
   const mf = await api("/api/music-folders");
   view.innerHTML = `<h1 style="margin:10px 0 18px">Settings</h1>
+    <div id="app-server" hidden></div>
     <h2 style="margin-top:0">Music folders</h2>
     <div id="mf-list">${foldersHTML(mf)}</div>
     ${mf.editable ? `<div class="actions"><button class="btn" id="mf-add">Add folder</button></div>`
@@ -1573,6 +1591,7 @@ async function renderSettings() {
   $("#rescan").onclick = async () => { await api("/api/scan", { method: "POST" }); toast("Scanning for changes"); watchProgress($("#lib-progress"), { idle: true }); };
   $("#fullscan").onclick = async () => { await api("/api/scan?full=true", { method: "POST" }); toast("Re-reading every file's tags"); watchProgress($("#lib-progress"), { idle: true }); };
   watchProgress($("#lib-progress"), { idle: true });
+  renderAppServer();
 }
 
 /* ---------------- router ---------------- */

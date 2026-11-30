@@ -175,8 +175,30 @@ def run_window():
     import webview
     DATA.mkdir(parents=True, exist_ok=True)
     _mac_dock_icon()
+    class WindowApi:
+        """Called from the page (Settings): the app's own settings."""
+        def __init__(self):
+            self.win = None
+
+        def app_info(self):
+            cur = load_cfg().get("server", "local")
+            return {"server": cur, "label": "This computer" if cur == "local" else cur.split("://", 1)[-1]}
+
+        def choose_server(self):
+            before = load_cfg().get("server", "local")
+            mode = "--choose-server"
+            cmd = [sys.executable, mode] if FROZEN else [sys.executable, str(Path(__file__).resolve()), mode]
+            subprocess.run(cmd, cwd=str(HERE), creationflags=NO_WINDOW if os.name == "nt" else 0)
+            after = load_cfg().get("server", "local")
+            if after != before:
+                # the menu-bar/tray app sees the change and restarts the player for the new server
+                self.win.load_url(server_url())
+            return self.app_info()
+
+    api = WindowApi()
     win = webview.create_window("Tonearm", server_url(), width=1320, height=860, min_size=(900, 600),
-                                background_color="#1c1713", text_select=True)
+                                background_color="#1c1713", text_select=True, js_api=api)
+    api.win = win
     # a persistent profile keeps your theme and zone choice between launches
     webview.start(private_mode=False, storage_path=str(DATA / "window"))
 
@@ -336,6 +358,15 @@ class Tray:
         """Keep both running; restart either if it stops unexpectedly."""
         fails: dict[str, list[float]] = {}
         while not self.quitting:
+            # the server was changed from the window's Settings: follow it
+            cur = load_cfg().get("server", "local")
+            if cur != self.cfg.get("server", "local"):
+                self.cfg = load_cfg()
+                self.stop_all(keep_window=True)
+                for w in self.wanted():
+                    if w != "window":
+                        self.start(w)
+                self.notify("Using the library on " + ("this computer" if cur == "local" else cur.split("://", 1)[-1]))
             for which in self.wanted():
                 p = self.procs.get(which)
                 if p and p.poll() is not None and not self.quitting:
