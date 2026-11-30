@@ -3,7 +3,7 @@ name = "tonearm-dsp"
 version = "0.1.0"
 edition = "2021"
 description = "Tonearm's upsampler: PCM to DSD with long sinc filters and high-order delta-sigma modulators"
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 rustfft = "6"

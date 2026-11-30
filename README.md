@@ -317,3 +317,26 @@ server/        Core (FastAPI)
 agent/         Windows endpoint
 tests/         fixtures and local stand-ins for the metadata services
 ```
+
+## License and disclaimer
+
+Tonearm is free software, released under the [GNU General Public License v3.0](LICENSE).
+You may use, study, change and share it. If you share a changed version, it must
+stay under the same license with its source available.
+
+**Use at your own risk.** Tonearm is provided "as is", without warranty of any
+kind. It sends audio straight to DACs, amplifiers and speakers, at volumes and in
+formats (including DSD) that the software sets. Set volume limits for your zones,
+start quietly, and check that each device handles a format before playing loudly.
+The authors aren't liable for any damage to equipment, hearing or files (see
+sections 15 and 16 of the license).
+
+Tonearm only reads your music library; it never changes or deletes music files.
+
+Tonearm includes or uses other open-source software under its own licenses,
+among them FFmpeg (LGPL/GPL), FastAPI, Uvicorn, mutagen, NumPy, pyatv,
+sounddevice/PortAudio, pywebview, pystray, PyInstaller, React Native, Expo and
+react-native-track-player.
+
+Copyright (C) 2026 globadyne and Tonearm contributors.
+

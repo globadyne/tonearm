@@ -5,6 +5,7 @@
 #endif
 
 [Setup]
+LicenseFile=..\LICENSE
 AppId={{6C1B8E0E-3D5A-4C7B-9C55-7A0F2B1D9E11}
 AppName=Tonearm
 AppVersion={#AppVersion}
