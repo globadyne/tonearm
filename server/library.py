@@ -103,9 +103,15 @@ _EDITION_WORDS = (
     r"mono|stereo|mix|sacd|sa-cd|dsd\d*|hdcd|shm|blu-?spec|mfsl|mofi|"
     r"original master|half[- ]speed|vinyl|lp|rip|cd|hi-?res|24[ -/]?bit|"
     r"\d{2,3}[ -/]\d{2,3}(\.\d)?|\d{2}bit|khz|flac|japan(ese)?|import|bonus|"
-    r"special|collector'?s|limited|legacy|super|definitive|complete"
+    r"special|collector'?s|limited|legacy|super|definitive|complete|"
+    r"mm ?\d\d|music matters|tone ?poet|classic vinyl|rvg|analogue productions|"
+    r"xrcd\d*|uhqcd|k2(hd)?|esoteric|audiophile|\d\d ?rpm"
 )
 _BRACKETED = re.compile(r"[\(\[\{]([^\)\]\}]*)[\)\]\}]")
+# Short all-caps codes in brackets are how collectors have long marked variants:
+# (MM33), [DCC], (OJC), (UHQR), (AP 45), (2xHD), [JP], (MFSL UDCD 550)
+_VARIANT_CODE = re.compile(r"(?=[^a-z]*[A-Z0-9])[A-Z0-9][A-Z0-9 .+&/#_\-]{0,17}|\d+x[A-Za-z]{2,4}")
+_ROMAN = re.compile(r"[IVXLC]+")
 _EDITION_RE = re.compile(_EDITION_WORDS, re.I)
 
 
@@ -122,7 +128,8 @@ def split_edition(title: str) -> tuple[str, str | None]:
 
     def repl(m):
         inner = m.group(1).strip()
-        if _EDITION_RE.search(inner) or re.fullmatch(r"\d{4}", inner):
+        if _EDITION_RE.search(inner) or re.fullmatch(r"\d{4}", inner) or \
+                (_VARIANT_CODE.fullmatch(inner) and not _ROMAN.fullmatch(inner)):
             editions.append(inner)
             return ""
         return m.group(0)
@@ -135,6 +142,28 @@ def split_edition(title: str) -> tuple[str, str | None]:
         base = base[: m.start()]
     base = re.sub(r"\s{2,}", " ", base).strip(" -–")
     return (base or title), (", ".join(editions) or None)
+
+
+_TAKE = re.compile(r"\b(alt(ernate)?|take|version|mono|stereo|live|edit|mix|demo|instrumental|bonus)\b", re.I)
+
+
+def work_title(versions: list[dict]) -> str:
+    """The name to show for a work whose versions are titled differently. A
+    self-titled reissue ('Art Blakey and the Jazz Messengers') loses to the name
+    the album is known by ('Moanin''); otherwise the most common title wins."""
+    from collections import Counter
+    titles = [(split_edition(v["title"])[0], v.get("album_artist") or "") for v in versions]
+    named = [t for t, a in titles if _norm(t) != _norm(a)] or [t for t, _ in titles]
+    return Counter(named).most_common(1)[0][0] if named else ""
+
+
+def _song_key(title: str) -> str | None:
+    """A track title for tracklist matching. Remaster notes are dropped; alternate
+    takes and other distinct recordings are kept apart from the master take."""
+    base, ed = split_edition(title or "")
+    if ed and _TAKE.search(ed):
+        return None          # 'Moanin' (Alternate Take)': a bonus, not part of the tracklist
+    return _norm(base) or None
 
 
 # ---------------- provenance detection ----------------
@@ -165,6 +194,40 @@ TRANSFER_LABELS = [
     (re.compile(r"\bHDTT\b|high definition tape transfers", re.I), "Reel-to-reel"),
     (re.compile(r"\btape project\b", re.I), "Reel-to-reel"),
 ]
+
+
+# Audiophile reissue series: (pattern, name shown as the edition, medium it implies).
+# A rip of a Music Matters 33 is a vinyl rip, whatever the files are.
+REISSUE_SERIES = [
+    (re.compile(r"\bmm ?33\b|music matters\D{0,8}33", re.I), "Music Matters 33", "Vinyl"),
+    (re.compile(r"\bmm ?45\b|music matters\D{0,8}45", re.I), "Music Matters 45", "Vinyl"),
+    (re.compile(r"\bmusic matters\b", re.I), "Music Matters", "Vinyl"),
+    (re.compile(r"\btone ?poet\b", re.I), "Tone Poet", "Vinyl"),
+    (re.compile(r"\bclassic vinyl\b|blue note 80\b", re.I), "Blue Note Classic Vinyl", "Vinyl"),
+    (re.compile(r"\bap ?45\b|analogue productions\D{0,6}45", re.I), "Analogue Productions 45", "Vinyl"),
+    (re.compile(r"\banalogue productions\b", re.I), "Analogue Productions", None),
+    (re.compile(r"\bmfsl\b|\bmofi\b|mobile fidelity", re.I), "Mobile Fidelity", None),
+    (re.compile(r"\brvg\b|rudy van gelder", re.I), "RVG Edition", None),
+    (re.compile(r"\bxrcd\d*\b", re.I), "XRCD", "CD"),
+    (re.compile(r"\besoteric\b", re.I), "Esoteric", "SACD"),
+    (re.compile(r"\buhqr\b", re.I), "UHQR", "Vinyl"),
+    (re.compile(r"\bdcc\b|dcc compact classics", re.I), "DCC Compact Classics", None),
+    (re.compile(r"\bojc\b|original jazz classics", re.I), "Original Jazz Classics", None),
+    (re.compile(r"\baudio fidelity\b", re.I), "Audio Fidelity", None),
+    (re.compile(r"\bspeakers corner\b", re.I), "Speakers Corner", "Vinyl"),
+    (re.compile(r"\bpure pleasure\b", re.I), "Pure Pleasure", "Vinyl"),
+    (re.compile(r"\bacoustic sounds\b", re.I), "Acoustic Sounds Series", "Vinyl"),
+    (re.compile(r"\b(org|original recordings group)\b", re.I), "Original Recordings Group", "Vinyl"),
+    (re.compile(r"\bimpex\b", re.I), "Impex", None),
+    (re.compile(r"\b2xhd\b", re.I), "2xHD", None),
+]
+
+
+def reissue_series(texts: list[str]) -> tuple[str, str | None] | None:
+    for rx, name, medium in REISSUE_SERIES:
+        if any(rx.search(t or "") for t in texts):
+            return name, medium
+    return None
 
 
 def label_media(texts: list[str]) -> str | None:
@@ -782,6 +845,12 @@ class Library:
                 label = _mode([t["label"] for t in ts])
                 media = detect_media([media_tag or "", edition or "", first["album"], *rel])
                 implied = label_media([label or "", edition or "", *rel])
+                series = reissue_series([edition or "", first["album"], label or "", *rel])
+                if series:
+                    # 'MM33' -> 'Music Matters 33', unless the tags already name it in full
+                    if not edition or series[0].lower() not in edition.lower():
+                        edition = series[0] if not edition or re.fullmatch(r"[\w ]{1,6}", edition) else f"{series[0]}, {edition}"
+                    implied = implied or series[1]
                 if implied and implied not in media:
                     media.insert(0, implied)
                 n_side = self._sidecar_count(aid, folders)
@@ -829,48 +898,83 @@ class Library:
                     "orchestra", "ensemble", "group", "his", "her", "various", "artists", "unknown"}
 
     def _merge_works(self):
-        """Join versions credited or tagged differently into one work.
+        """Join versions credited, titled or tagged differently into one work.
 
-        Same title (edition text stripped) plus a shared distinctive artist name
-        ('Bill Evans Trio' / 'Evans - Peacock - Motian') makes one work. An untagged
-        copy may join a MusicBrainz release group, but two different release groups
-        are never merged: MusicBrainz says they are different works.
+        Two albums are the same work when they share a distinctive artist name
+        ('Bill Evans Trio' / 'Evans - Peacock - Motian') and either
+          - the same title once edition text is stripped, or
+          - essentially the same tracklist, which catches retitled reissues:
+            Blue Note 4003 'Art Blakey and the Jazz Messengers' is the album
+            everyone calls 'Moanin''.
+        An untagged copy may join a MusicBrainz release group, but two different
+        release groups (or Discogs masters) are never merged.
         """
         rows = self.db.execute("SELECT id, work_id, title, album_artist FROM albums").fetchall()
+        if len(rows) < 2:
+            return
+        tokens = {r["id"]: {w for w in re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKD", r["album_artist"] or "").lower())
+                            if len(w) >= 4 and w not in self._ARTIST_STOP} for r in rows}
+        parent = {r["work_id"]: r["work_id"] for r in rows}
+        ids = {r["work_id"]: ({r["work_id"]} if r["work_id"][:3] in ("mb:", "dm:") else set()) for r in rows}
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a, b):
+            if not tokens[a["id"]] & tokens[b["id"]]:
+                return
+            ra, rb = find(a["work_id"]), find(b["work_id"])
+            both = ids[ra] | ids[rb]
+            if ra == rb or any(len([i for i in both if i.startswith(ns)]) > 1 for ns in ("mb:", "dm:")):
+                return
+            rank = lambda x: (0 if x.startswith("mb:") else 1 if x.startswith("dm:") else 2, x)
+            keep, drop = (ra, rb) if rank(ra) <= rank(rb) else (rb, ra)   # keep the MusicBrainz id
+            parent[drop] = keep
+            ids[keep] |= ids[drop]
+
+        # 1. same title
         by_title: dict[str, list] = {}
         for r in rows:
             by_title.setdefault(_norm(split_edition(r["title"])[0]), []).append(r)
         for group in by_title.values():
-            if len({r["work_id"] for r in group}) < 2:
-                continue
-            tokens = {r["id"]: {w for w in re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKD", r["album_artist"] or "").lower())
-                                if len(w) >= 4 and w not in self._ARTIST_STOP} for r in group}
-            parent = {r["work_id"]: r["work_id"] for r in group}
-            # authoritative ids per namespace (mb: MusicBrainz, dm: Discogs master)
-            mb = {r["work_id"]: ({r["work_id"]} if r["work_id"][:3] in ("mb:", "dm:") else set()) for r in group}
-
-            def find(x):
-                while parent[x] != x:
-                    parent[x] = parent[parent[x]]
-                    x = parent[x]
-                return x
             for i, a in enumerate(group):
                 for b in group[i + 1:]:
-                    if not tokens[a["id"]] & tokens[b["id"]]:
-                        continue
-                    ra, rb = find(a["work_id"]), find(b["work_id"])
-                    ids = mb[ra] | mb[rb]
-                    if ra == rb or any(len([i for i in ids if i.startswith(ns)]) > 1 for ns in ("mb:", "dm:")):
-                        continue
-                    # keep the MusicBrainz id as the work id when there is one
-                    rank = lambda x: (0 if x.startswith("mb:") else 1 if x.startswith("dm:") else 2, x)
-                    keep, drop = (ra, rb) if rank(ra) <= rank(rb) else (rb, ra)
-                    parent[drop] = keep
-                    mb[keep] |= mb[drop]
-            for r in group:
-                root = find(r["work_id"])
-                if root != r["work_id"]:
-                    self.db.execute("UPDATE albums SET work_id=? WHERE id=?", (root, r["id"]))
+                    union(a, b)
+
+        # 2. same tracklist, compared within each distinctive artist name
+        songs: dict[str, set] = {}
+        for t in self.db.execute("SELECT album_id, title FROM tracks WHERE album_id IS NOT NULL"):
+            k = _song_key(t["title"])
+            if k:
+                songs.setdefault(t["album_id"], set()).add(k)
+        # candidate pairs share a song title; count how many (rare titles only:
+        # 'Intro' or 'Untitled' on hundreds of albums says nothing)
+        by_id = {r["id"]: r for r in rows}
+        by_song: dict[str, list] = {}
+        for aid, ks in songs.items():
+            if len(ks) >= 3 and aid in by_id:
+                for k in ks:
+                    by_song.setdefault(k, []).append(aid)
+        common: dict[tuple, int] = {}
+        for aids in by_song.values():
+            if 1 < len(aids) <= 60:
+                for i, x in enumerate(aids):
+                    for y in aids[i + 1:]:
+                        key = (x, y) if x < y else (y, x)
+                        common[key] = common.get(key, 0) + 1
+        for (x, y), n in common.items():
+            nx, ny = len(songs[x]), len(songs[y])
+            # most of the shorter list, and at least half of the longer (bonus tracks allowed)
+            if n >= 3 and n >= 0.8 * min(nx, ny) and n >= 0.5 * max(nx, ny):
+                union(by_id[x], by_id[y])
+
+        for r in rows:
+            root = find(r["work_id"])
+            if root != r["work_id"]:
+                self.db.execute("UPDATE albums SET work_id=? WHERE id=?", (root, r["id"]))
 
     # ---------- cover art ----------
     @staticmethod
@@ -1133,7 +1237,7 @@ class Library:
             }
         return {
             "work_id": work_id,
-            "title": split_edition(vers[0]["title"])[0],
+            "title": work_title(vers),
             "album_artist": vers[0]["album_artist"],
             "reference": ref["id"],
             "versions": vers,
