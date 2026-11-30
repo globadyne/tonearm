@@ -6,3 +6,7 @@ export async function setPhonePlayerEnabled(_on: boolean) {}
 export function registerPlaybackService() {}
 export async function startPhonePlayer() {}
 export function stopPhonePlayer(_stopAudio = true) {}
+
+export async function syncRemote(_z: any) {}
+export async function lockScreenEnabled() { return false; }
+export async function setLockScreenEnabled(_on: boolean) {}

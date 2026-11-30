@@ -3,7 +3,7 @@ import React from "react";
 import { Modal, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api, control, disconnectLive, selectZone } from "../api";
-import { phonePlayerEnabled, phonePlayerSupported, setPhonePlayerEnabled } from "../phonePlayer";
+import { lockScreenEnabled, phonePlayerEnabled, phonePlayerSupported, setLockScreenEnabled, setPhonePlayerEnabled } from "../phonePlayer";
 import { currentZone, saveServer, saveTheme, setState, useStore, Zone } from "../store";
 import { THEMES } from "../theme";
 import { Cover, Faint, Icon, Muted, T, useTheme } from "../ui";
@@ -101,7 +101,8 @@ export function ZoneSheet({ visible, onClose }: { visible: boolean; onClose: () 
 export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose: () => void }) {
   const t = useTheme();
   const [asPlayer, setAsPlayer] = React.useState(true);
-  React.useEffect(() => { phonePlayerEnabled().then(setAsPlayer); }, [visible]);
+  const [lockScreen, setLockScreen] = React.useState(true);
+  React.useEffect(() => { phonePlayerEnabled().then(setAsPlayer); lockScreenEnabled().then(setLockScreen); }, [visible]);
   const server = useStore((s) => s.server);
   const name = useStore((s) => s.serverName);
   const connected = useStore((s) => s.connected);
@@ -125,6 +126,17 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
           <View style={{ flex: 1 }}>
             <T weight="semibold">Use this phone as a player</T>
             <Muted size={13}>Offer this phone in "Play on", for headphones and Bluetooth.</Muted>
+          </View>
+        </Pressable>
+      ) : null}
+      {phonePlayerSupported ? (
+        <Pressable onPress={() => { const v = !lockScreen; setLockScreen(v); setLockScreenEnabled(v); }}
+          accessibilityRole="switch" accessibilityState={{ checked: lockScreen }}
+          style={{ flexDirection: "row", alignItems: "center", gap: 12, padding: 12 }}>
+          <Icon name={lockScreen ? "checkbox" : "square-outline"} color={lockScreen ? t.accent : t.faint} />
+          <View style={{ flex: 1 }}>
+            <T weight="semibold">Lock screen and volume buttons</T>
+            <Muted size={13}>Control the selected zone from the lock screen, and step its volume with the phone's buttons.</Muted>
           </View>
         </Pressable>
       ) : null}
