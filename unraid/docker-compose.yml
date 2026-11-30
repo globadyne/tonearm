@@ -48,4 +48,6 @@ services:
 
     labels:
       net.unraid.docker.webui: "http://[IP]:[PORT:8686]/"
+      # The Docker tab icon, served by Tonearm itself (put your Unraid IP in)
+      net.unraid.docker.icon: "http://YOUR-UNRAID-IP:8686/static/icon.png"
       net.unraid.docker.managed: "composeman"

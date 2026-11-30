@@ -13,6 +13,7 @@
   <Project>https://github.com/globadyne/tonearm</Project>
   <Overview>Tonearm: a music server for collectors. Bit-perfect and gapless playback with native DSD to DLNA renderers (Eversolo), AirPlay (Apple TV), Windows/Mac players and phones; a Versions view for comparing masterings, transfers and pressings; provenance and lineage tracking; and a built-in PCM-to-DSD upsampler.</Overview>
   <Category>MediaServer:Music</Category>
+  <Icon>http://[IP]:8686/static/icon.png</Icon>
   <WebUI>http://[IP]:[PORT:8686]/</WebUI>
   <ExtraParams>--restart unless-stopped</ExtraParams>
   <Config Name="Web UI port" Target="TONEARM_PORT" Default="8686" Mode="" Description="Port for the web app, phone apps and players (host networking)." Type="Variable" Display="always" Required="true" Mask="false">8686</Config>
