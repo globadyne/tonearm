@@ -225,6 +225,12 @@ class SoundDeviceOutput(Output):
         """The ASIO driver behind this device, if it is an ASIO device."""
         if platform.system() != "Windows" or os.environ.get("TONEARM_NO_NATIVE_DSD"):
             return None
+        if hasattr(self, "_clsid"):
+            return self._clsid
+        self._clsid = self._find_clsid()
+        return self._clsid
+
+    def _find_clsid(self):
         try:
             info = self.sd.query_devices(int(self.device))
             if "ASIO" not in self.sd.query_hostapis(info["hostapi"])["name"]:
@@ -267,9 +273,13 @@ class SoundDeviceOutput(Output):
             if not clsid:
                 raise RuntimeError("native DSD needs the DAC's ASIO driver")
             import asio_dsd
+            # PortAudio keeps per-driver ASIO state; shut it down while Tonearm
+            # drives the ASIO driver directly, so the two never meet
+            self._portaudio(False)
             self.dsd = asio_dsd.AsioDsdOutput(clsid)
             self.dtype = self.dsd.open(fmt, pull)
             return self.dtype
+        self._portaudio(True)
         if fmt["sample_fmt"] == "s16le" and fmt["kind"] == "pcm":
             candidates = ["int16", "int32", "int24"]
         else:
@@ -288,6 +298,21 @@ class SoundDeviceOutput(Output):
                 last = e
         raise RuntimeError(f"device refused {rate} Hz / {ch} ch: {last}")
 
+    def _portaudio(self, on: bool):
+        """Switch PortAudio off for native DSD and back on for PCM (audio thread)."""
+        if on == getattr(self, "_pa_on", True):
+            return
+        try:
+            if on:
+                self.sd._initialize()
+                log.info("PCM: PortAudio restarted after native DSD")
+            else:
+                self.sd._terminate()
+                log.info("native DSD: PortAudio paused")
+            self._pa_on = on
+        except Exception as e:
+            log.warning("PortAudio %s failed: %s", "restart" if on else "pause", e)
+
     def start(self):
         audio().call(lambda: self.dsd.start() if self.dsd else (self.stream and self.stream.start()))
 
@@ -301,6 +326,7 @@ class SoundDeviceOutput(Output):
         if self.dsd:
             self.dsd.close()
             self.dsd = None
+            self._portaudio(True)       # PortAudio is only paused while native DSD is open
         if self.stream:
             try:
                 self.stream.close()
