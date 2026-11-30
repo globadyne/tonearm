@@ -205,13 +205,33 @@ class UpnpZone(Zone):
         mime = None if dst else self.r.accepts(mimes)
         if mime is None and not self.r.sink_protocols and ext in (".flac", ".wav", ".dsf", ".dff", ".mp3", ".m4a"):
             mime = mimes[0]  # renderer didn't list formats; trust common ones
+        up = self._upsample_mime(track)
+        if up:
+            return f"/up/{track['id']}.dff", up, "upsampled"
         if mime:
             return f"/media/{track['id']}{ext}", mime, False
         return f"/transcode/{track['id']}.flac", "audio/flac", True
 
+    def _upsample_mime(self, track: dict) -> str | None:
+        """The DFF mime type to use when this zone upsamples PCM to DSD, else None."""
+        from .. import dsp, upstream
+        s = dsp.settings(self.id)
+        if not upstream.wanted(track, s) or not dsp.engine_path():
+            return None
+        mime = self.r.accepts(MIME[".dff"])
+        if mime is None and not self.r.sink_protocols:
+            mime = MIME[".dff"][0]
+        return mime
+
     def _uri(self, qi: int, track: dict) -> tuple[str, str, bool]:
         path, mime, tx = self._delivery(track)
-        return f"{self.media_base}{path}?z={urllib.parse.quote(self.id)}&q={qi}", mime, tx
+        uri = f"{self.media_base}{path}?z={urllib.parse.quote(self.id)}&q={qi}"
+        if tx == "upsampled":
+            # a new URL when the settings change, so the renderer can't reuse an old stream
+            from .. import dsp
+            s = dsp.settings(self.id)
+            uri += f"&v={s['dsd']}.{s['filter']}.{s['modulator']}.{s.get('gain_db', 0)}"
+        return uri, mime, tx
 
     def _didl(self, track: dict, uri: str, mime: str) -> str:
         e = lambda s: html.escape(str(s or ""), quote=True)
@@ -222,12 +242,24 @@ class UpnpZone(Zone):
                 # path ends in .jpg and changes when the cover is re-picked (no stale renderer cache)
                 art = f"{self.media_base}/art/{track['album_id']}/{row[0]['art_v'] or 0}.jpg"
         attrs = f'protocolInfo="http-get:*:{mime}:{DLNA_FLAGS}" duration="{_hms(track.get("duration") or 0)}.000"'
-        if track.get("size"):
-            attrs += f' size="{track["size"]}"'
-        if track.get("sample_rate"):
-            attrs += f' sampleFrequency="{track["sample_rate"]}"'
-        if track.get("bit_depth"):
-            attrs += f' bitsPerSample="{track["bit_depth"]}"'
+        up = "/up/" in uri
+        size = track.get("size")
+        if up:
+            from .. import dsp, upstream
+            s = dsp.settings(self.id)
+            try:
+                size = upstream.size_sync(track, s)
+            except Exception:
+                size = None
+        if size:
+            attrs += f' size="{size}"'
+        if up:
+            attrs += f' sampleFrequency="{dsp.DSD_RATES[s["dsd"]]}" bitsPerSample="1"'
+        else:
+            if track.get("sample_rate"):
+                attrs += f' sampleFrequency="{track["sample_rate"]}"'
+            if track.get("bit_depth"):
+                attrs += f' bitsPerSample="{track["bit_depth"]}"'
         if track.get("channels"):
             attrs += f' nrAudioChannels="{track["channels"]}"'
         return (
@@ -248,8 +280,16 @@ class UpnpZone(Zone):
             + '<upnp:class>object.item.audioItem.musicTrack</upnp:class>'
             f'<res {attrs}>{e(uri)}</res></item></DIDL-Lite>')
 
-    def _signal(self, track: dict, transcoded: bool) -> dict:
+    def _signal(self, track: dict, transcoded) -> dict:
         label = track.get("format") or ""
+        if transcoded == "upsampled":
+            from .. import dsp
+            s = dsp.settings(self.id)
+            f, m = dsp.describe(s)
+            src = f"{(track.get('sample_rate') or 0) / 1000:g} kHz"
+            return {"source": label, "steps": [f"Upsampled {src} → {s['dsd']} by Tonearm ({f})",
+                                               f"Modulator: {m}", "Sent as DSD (DFF)"],
+                    "output": f"{self.name} · native {s['dsd']}", "quality": "upsampled"}
         if not transcoded:
             return {"source": label, "steps": ["Original file streamed untouched"],
                     "output": f"{self.name} decodes natively", "quality": "bit-perfect"}

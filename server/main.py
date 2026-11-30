@@ -675,6 +675,55 @@ async def transcode(name: str, request: Request):
     return StreamingResponse(body(), headers=headers, media_type="audio/flac")
 
 
+@app.api_route("/up/{name}", methods=["GET", "HEAD"])
+async def upsampled(name: str, request: Request, z: str = "", q: int = -1):
+    """A PCM track upsampled to DSD for a network renderer, as a DFF file made on the fly.
+
+    The zone's upsampling settings apply; its neighbours in the zone's queue are
+    used at gapless joins. Byte ranges work (the renderer seeks with them)."""
+    from . import dsp, upstream
+    try:
+        track_id = int(name.split(".")[0])
+    except ValueError:
+        raise HTTPException(404)
+    t = library.track(track_id)
+    if not t or t["is_dsd"] or not Path(t["path"]).exists():
+        raise HTTPException(404)
+    prev = nxt = None
+    zone = zones.zones.get(z) if z else None
+    if zone is not None and q >= 0:
+        cur = zone.track_at(q)
+        if cur and cur["id"] == track_id:
+            prev, nxt = zone.track_at(q - 1) if q > 0 else None, zone.track_at(q + 1)
+    s = dsp.settings(z) if z else dict(dsp.DEFAULTS)
+    try:
+        p = await upstream.plan(t, prev, nxt, s)
+    except Exception as e:
+        log.warning("upsampled stream for %s: %s", track_id, e)
+        raise HTTPException(500, "can't prepare this track")
+    mime = "audio/x-dff"
+    headers = _dlna_headers(mime)
+    start, end, status = 0, p.size - 1, 200
+    rng = request.headers.get("range")
+    if rng and rng.startswith("bytes="):
+        a, _, b = rng[6:].split(",")[0].partition("-")
+        if a:
+            start = int(a)
+            end = int(b) if b else p.size - 1
+        elif b:
+            start = max(0, p.size - int(b))
+        end = min(end, p.size - 1)
+        if start > end:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{p.size}"})
+        status = 206
+        headers["Content-Range"] = f"bytes {start}-{end}/{p.size}"
+    headers["Content-Length"] = str(end - start + 1)
+    if request.method == "HEAD":
+        return Response(status_code=status, headers=headers, media_type=mime)
+    key = (track_id, z, q, json.dumps(s, sort_keys=True))
+    return StreamingResponse(upstream.stream(p, start, end, key), status_code=status, headers=headers, media_type=mime)
+
+
 # ---------------- zones ----------------
 @app.get("/api/zones")
 def get_zones():

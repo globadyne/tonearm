@@ -1257,11 +1257,12 @@ function applyTheme(id) {
   renderPosition();
 }
 
-/* Upsampling (Tonearm's DSD engine) for a Windows player zone */
+/* Upsampling (Tonearm's DSD engine) for a player zone or a DSD-capable network renderer */
 async function renderDsp(el, z) {
   if (!z) return;
   const [info, st] = await Promise.all([api("/api/dsp"), api(`/api/zones/${encodeURIComponent(z.id)}/dsp`)]);
-  const native = (z.details?.dsd_rates || []).map((r) => `DSD${Math.round(r / 44100)}`);
+  const upnp = z.kind === "upnp";
+  const native = upnp ? (z.native_dsd ? [...info.rates] : []) : (z.details?.dsd_rates || []).map((r) => `DSD${Math.round(r / 44100)}`);
   if (!info.available) {
     el.innerHTML = `<p class="faint small" style="margin-top:8px">Upsampling: the engine (tonearm-dsp) isn't installed on the server.</p>`;
     return;
@@ -1269,6 +1270,7 @@ async function renderDsp(el, z) {
   const cat = info.catalogue;
   const opt = (list, cur, label = (x) => x.name) => list.map((x) => `<option value="${esc(x.id)}" ${x.id === cur ? "selected" : ""}>${esc(label(x))}</option>`).join("");
   const rates = info.rates.map((r) => ({ id: r, name: native.includes(r) ? r : `${r} (not offered by this DAC)` }));
+  const rateNote = upnp ? `<p class="faint small">Tonearm makes the DSD and streams it to ${esc(z.name)} as DFF files over the network: DSD256 needs about 23 Mbit/s and DSD512 about 45 Mbit/s, so a wired connection is best for DSD512. Pick a rate the renderer supports.</p>` : "";
   const f = cat.filters.find((x) => x.id === st.filter) || cat.filters[0];
   const m = cat.modulators.find((x) => x.id === st.modulator) || cat.modulators[0];
   const noise = m.noise_20k_db?.[st.dsd];
@@ -1276,11 +1278,14 @@ async function renderDsp(el, z) {
     <summary><span class="d-title">Upsampling</span><span class="d-sum">${st.enabled ? `On: ${esc(st.dsd)}, ${esc(f.name)}, ${esc(m.name)}` : "Off: bit-perfect"}</span></summary>
     <form class="dsp-form">
       <label class="check"><input type="checkbox" name="enabled" ${st.enabled ? "checked" : ""}> Upsample PCM to DSD</label>
-      ${native.length ? "" : `<p class="lk-err">${esc(z.name)}'s current output doesn't play native DSD, so upsampling can't be used. Choose the DAC's ASIO driver as the output device.</p>`}
+      ${native.length ? "" : upnp
+        ? `<p class="lk-err">${esc(z.name)} doesn't list DSD among the formats it plays, so upsampling can't be used.</p>`
+        : `<p class="lk-err">${esc(z.name)}'s current output doesn't play native DSD, so upsampling can't be used. Choose the DAC's ASIO driver as the output device.</p>`}
       <div class="two">
         <label class="field">Output rate<select name="dsd">${opt(rates, st.dsd)}</select></label>
         <label class="field">Headroom<select name="gain_db">${[0, -1, -3, -6].map((g) => `<option value="${g}" ${+st.gain_db === g ? "selected" : ""}>${g ? `${g} dB` : "None"}</option>`).join("")}</select></label>
       </div>
+      ${rateNote}
       <label class="field">Filter<select name="filter">${opt(cat.filters, st.filter)}</select></label>
       <p class="faint small">${esc(f.about)}</p>
       <label class="field">Modulator<select name="modulator">${opt(cat.modulators, st.modulator)}</select></label>
@@ -1350,7 +1355,7 @@ async function renderSettings() {
       <span class="grow"><div>${esc(z.name)}</div><div class="faint" style="font-size:14px">${zoneSubtitle(z)}</div>
         ${z.kind === "agent" && z.details?.devices?.length ? `<label class="field" style="margin-top:6px">Output device
           <select data-agent-dev="${esc(z.id)}">${z.details.devices.map((d) => `<option value="${esc(d.id)}" ${d.id === z.details.device ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select></label>` : ""}
-        ${z.kind === "agent" ? `<div class="dsp-panel" data-dsp-zone="${esc(z.id)}"></div>` : ""}
+        ${z.kind === "agent" || (z.kind === "upnp" && z.native_dsd) ? `<div class="dsp-panel" data-dsp-zone="${esc(z.id)}"></div>` : ""}
         ${z.vol ? `<div class="dsp-panel" data-vol-zone="${esc(z.id)}"></div>` : ""}</span></li>`).join("")}</ul>` : ""}
     <p class="muted" style="margin-top:10px">DLNA renderers and Apple TVs are found automatically. If one doesn't appear, add its description URL to TONEARM_RENDERERS on the server. Windows PCs join when Tonearm Agent runs on them.</p>`;
   view.querySelectorAll("[data-theme-id]").forEach((b) => b.onclick = () => {
