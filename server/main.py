@@ -689,7 +689,7 @@ async def zone_dsp_set(zone_id: str, request: Request):
     from . import dsp
     z = _zone(zone_id)
     s = dsp.save(zone_id, await request.json())
-    if z.state in ("playing", "buffering") and z.now_playing:
+    if z.state in ("playing", "buffering") and z.track_at(z.index):
         await z.start(z.index, z.current_position())
     return s
 
