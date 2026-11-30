@@ -475,6 +475,14 @@ def artists():
     return library.artists()
 
 
+@app.get("/api/artist/{key}")
+def artist(key: str):
+    name = library.artist_name(key)
+    if not name:
+        raise HTTPException(404)
+    return {"key": key, "name": name}
+
+
 @app.get("/api/search")
 def search(q: str):
     return library.search(q) if q.strip() else {"artists": [], "albums": [], "tracks": []}

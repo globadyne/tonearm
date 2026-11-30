@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS albums (
     country TEXT, edition TEXT, mb_album_id TEXT, folder TEXT, folders TEXT,
     has_art INTEGER DEFAULT 0, art_key TEXT, added REAL, best_format TEXT,
     track_count INTEGER, duration REAL, dr INTEGER,
-    source_media TEXT, mastered_by TEXT, sidecars INTEGER DEFAULT 0, art_v INTEGER DEFAULT 0
+    source_media TEXT, mastered_by TEXT, sidecars INTEGER DEFAULT 0, art_v INTEGER DEFAULT 0,
+    artist_key TEXT                 -- album artist with spelling differences removed (& / and / The)
 );
 CREATE TABLE IF NOT EXISTS art (
     album_id TEXT PRIMARY KEY,
@@ -110,7 +111,7 @@ _EDITION_RE = re.compile(_EDITION_WORDS, re.I)
 
 def _norm(s: str) -> str:
     s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode()
-    s = s.lower().replace("&", "and")
+    s = s.lower().replace("&", " and ").replace("+", " and ")
     s = re.sub(r"^the\s+", "", s)
     return re.sub(r"[^a-z0-9]+", "", s)
 
@@ -802,6 +803,10 @@ class Library:
                      round(sum(drs) / len(drs)) if drs else None,
                      " → ".join(media) if media else None,
                      _mode([t["mastered_by"] for t in ts]), n_side, art_v or 0))
+            # one artist across spellings: 'Art Blakey & The Jazz Messengers' = '... And The ...'
+            db.executemany("UPDATE albums SET artist_key=? WHERE id=?",
+                           [(_norm(r["album_artist"]) or "unknown", r["id"])
+                            for r in db.execute("SELECT id, album_artist FROM albums").fetchall()])
             self._apply_release_links()
             self._merge_works()
             db.commit()
@@ -1024,7 +1029,8 @@ class Library:
         }.get(sort, "a.album_artist COLLATE NOCASE")
         where, args = [], []
         if artist:
-            where.append("a.album_artist = ?")
+            where.append("(a.artist_key = ? OR a.album_artist = ?)")
+            args.append(artist)
             args.append(artist)
         if fmt == "dsd":
             where.append("a.best_format LIKE 'DS%'")
@@ -1134,10 +1140,20 @@ class Library:
             "matrix": [matrix[k] for k in order],
         }
 
+    # the spelling most of an artist's albums use, shown as the artist's name
+    _ARTIST_NAME = """(SELECT a2.album_artist FROM albums a2 WHERE a2.artist_key=a.artist_key
+        GROUP BY a2.album_artist ORDER BY COUNT(*) DESC, LENGTH(a2.album_artist) DESC, a2.album_artist LIMIT 1)"""
+
     def artists(self):
-        return self._q("""SELECT album_artist name, COUNT(DISTINCT work_id) works, COUNT(*) albums,
-            (SELECT id FROM albums a2 WHERE a2.album_artist=a.album_artist AND has_art=1 LIMIT 1) art
-            FROM albums a GROUP BY album_artist ORDER BY album_artist COLLATE NOCASE""")
+        rows = self._q(f"""SELECT a.artist_key key, {self._ARTIST_NAME} name, COUNT(DISTINCT a.work_id) works,
+            COUNT(*) albums, COUNT(DISTINCT a.album_artist) spellings,
+            (SELECT id FROM albums a3 WHERE a3.artist_key=a.artist_key AND has_art=1 LIMIT 1) art
+            FROM albums a GROUP BY a.artist_key""")
+        return sorted(rows, key=lambda r: (r["name"] or "").lower())
+
+    def artist_name(self, key: str) -> str | None:
+        r = self._q(f"SELECT {self._ARTIST_NAME} name FROM albums a WHERE a.artist_key=? LIMIT 1", (key,))
+        return r[0]["name"] if r else None
 
     def track(self, track_id):
         r = self._tracks_where("t.id=?", (track_id,))
@@ -1181,8 +1197,9 @@ class Library:
             targs += [f"%{w}%"] * len(track_cols)
         like = f"%{q}%"
         return {
-            "artists": self._q("""SELECT album_artist name, COUNT(DISTINCT work_id) works FROM albums
-                WHERE album_artist LIKE ? GROUP BY album_artist LIMIT ?""", (like, limit)),
+            "artists": self._q(f"""SELECT a.artist_key key, {self._ARTIST_NAME} name, COUNT(DISTINCT a.work_id) works
+                FROM albums a WHERE a.artist_key IN (SELECT artist_key FROM albums WHERE album_artist LIKE ?)
+                GROUP BY a.artist_key LIMIT ?""", (like, limit)),
             "albums": albums,
             "tracks": self._tracks_where(" AND ".join(twhere), targs, limit),
         }

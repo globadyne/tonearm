@@ -576,7 +576,8 @@ async function renderLibrary(artist) {
   const qs = new URLSearchParams({ sort: L.sort, group: L.group });
   if (L.fmt) qs.set("fmt", L.fmt);
   if (artist) qs.set("artist", artist);
-  view.innerHTML = `<h1 style="margin:10px 0 4px">${artist ? esc(artist) : "Library"}</h1>
+  const artistName = artist ? (await api(`/api/artist/${encodeURIComponent(artist)}`).catch(() => ({ name: artist }))).name : null;
+  view.innerHTML = `<h1 style="margin:10px 0 4px">${artist ? esc(artistName) : "Library"}</h1>
     <div class="toolbar">
       <div class="seg" role="group" aria-label="Filter">
         ${[["", "All"], ["hires", "Hi-res"], ["dsd", "DSD"], ["multi", "Several versions"]].map(([v, l]) =>
@@ -619,7 +620,7 @@ async function renderArtists() {
   setNav("artists");
   const list = await api("/api/artists");
   view.innerHTML = `<h1 style="margin:10px 0 16px">Artists</h1><ul class="list">${list.map((a) => `
-    <li><a class="grow" href="#/artist/${encodeURIComponent(a.name)}" style="display:flex;gap:12px;align-items:center">
+    <li><a class="grow" href="#/artist/${encodeURIComponent(a.key)}" style="display:flex;gap:12px;align-items:center">
       ${a.art ? `<img class="thumb" src="${art(a.art)}" alt="" loading="lazy">` : `<span class="thumb"></span>`}
       <span class="grow"><div>${esc(a.name)}</div><div class="faint" style="font-size:14px">${a.works} ${a.works === 1 ? "work" : "works"}${a.albums > a.works ? `, ${a.albums} versions` : ""}</div></span></a></li>`).join("")}</ul>`;
 }
@@ -655,7 +656,7 @@ async function renderAlbum(id) {
       <div class="cover-wrap">${cover(a, "l")}<button class="btn ghost change-art" id="a-art">Change cover</button></div>
       <div>
         <h1>${esc(a.title)}</h1>
-        <div style="font-size:20px;margin-top:6px"><a href="#/artist/${encodeURIComponent(a.album_artist)}">${esc(a.album_artist)}</a></div>
+        <div style="font-size:20px;margin-top:6px"><a href="#/artist/${encodeURIComponent(a.artist_key || a.album_artist)}">${esc(a.album_artist)}</a></div>
         <div class="facts">
           ${fmtChip(a.best_format)}
           ${a.year ? `<span>Released <b>${a.year}</b></span>` : ""}
@@ -917,7 +918,7 @@ async function renderSearch(q) {
   if (!q) return renderLibrary();
   const r = await api(`/api/search?q=${encodeURIComponent(q)}`);
   view.innerHTML = `<h1 style="margin:10px 0 12px">Results for “${esc(q)}”</h1>
-    ${r.artists.length ? `<h2>Artists</h2><ul class="list">${r.artists.map((a) => `<li><a class="grow" href="#/artist/${encodeURIComponent(a.name)}">${esc(a.name)}</a></li>`).join("")}</ul>` : ""}
+    ${r.artists.length ? `<h2>Artists</h2><ul class="list">${r.artists.map((a) => `<li><a class="grow" href="#/artist/${encodeURIComponent(a.key)}">${esc(a.name)}</a></li>`).join("")}</ul>` : ""}
     ${r.albums.length ? `<h2>Albums</h2><div class="grid">${r.albums.map((a) => albumCard(a).replace("</a>", a.match ? `<div class="why">${esc(a.match)}</div></a>` : "</a>")).join("")}</div>` : ""}
     ${r.tracks.length ? `<h2>Tracks</h2><table class="tracks"><tbody>${r.tracks.map((t) => `<tr data-track="${t.id}" data-album="${esc(t.album_id)}">
       <td class="ti">${esc(t.title)}<small>${esc(t.artist)} — ${esc(t.album)}</small></td><td class="r hide-s">${fmtChip(t.format)}</td><td class="r">${time(t.duration)}</td></tr>`).join("")}</tbody></table>` : ""}
