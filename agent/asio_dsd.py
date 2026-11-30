@@ -211,6 +211,25 @@ class Driver:
         return self.future(kAsioSetIoFormat, ctypes.cast(byref(fmt), c_void_p)) == ASE_SUCCESS
 
 
+class _MSG(Structure):
+    _fields_ = [("hwnd", c_void_p), ("message", ctypes.c_uint), ("wParam", ctypes.c_size_t),
+                ("lParam", ctypes.c_ssize_t), ("time", ctypes.c_ulong), ("pt", ctypes.c_long * 2),
+                ("lPrivate", ctypes.c_ulong)]
+
+
+def pump_messages():
+    """Deliver pending window messages on this thread. ASIO drivers are COM objects
+    living on the thread that created them; some rely on that thread's messages
+    (timers, hidden windows) to run their streaming."""
+    if sys.platform != "win32":
+        return
+    user32 = ctypes.windll.user32
+    msg = _MSG()
+    while user32.PeekMessageW(byref(msg), None, 0, 0, 1):      # PM_REMOVE
+        user32.TranslateMessage(byref(msg))
+        user32.DispatchMessageW(byref(msg))
+
+
 def _hwnd():
     try:
         return ctypes.windll.user32.GetDesktopWindow()
@@ -243,6 +262,7 @@ class AsioDsdOutput:
         self.drv: Driver | None = None
         self.running = False
         self.reset_needed = False
+        self.callbacks = 0
 
     def open(self, fmt: dict, pull) -> str:
         """fmt: kind 'dsd', rate = bytes per second per channel (DSD rate / 8)."""
@@ -286,8 +306,10 @@ class AsioDsdOutput:
                 raise AsioError("the driver couldn't create DSD buffers")
             self.tmp = bytearray(self.nbytes * ch)
             self.has_output_ready = drv.output_ready() == ASE_OK
-            log.info("native DSD open: %.4f MHz, %d ch, %d-byte buffers, %s-first",
-                     dsd_rate / 1e6, ch, self.nbytes, "LSB" if self.lsb_first else "MSB")
+            log.info("native DSD open: %.4f MHz, %d ch, buffer %d samples (driver min %d, max %d, preferred %d, "
+                     "granularity %d), sample type %d (%s-first), outputReady %s",
+                     dsd_rate / 1e6, ch, size, mn, mx, pref, gran, stype, "LSB" if self.lsb_first else "MSB",
+                     "yes" if self.has_output_ready else "no")
             # prefill both halves so playback starts cleanly
             self._fill(0)
             self._fill(1)
@@ -310,6 +332,9 @@ class AsioDsdOutput:
         drv = self.drv
         if drv is None:
             return
+        self.callbacks += 1
+        if self.callbacks == 1:
+            log.info("native DSD: driver asked for the first buffer")
         try:
             self._fill(index)
             if self.has_output_ready:
@@ -335,8 +360,21 @@ class AsioDsdOutput:
         return 0
 
     def start(self):
-        if self.drv and not self.running and self.drv.start() == ASE_OK:
-            self.running = True
+        if not self.drv or self.running:
+            return
+        err = self.drv.start()
+        if err != ASE_OK:
+            raise AsioError(f"the ASIO driver wouldn't start native DSD (ASIOStart error {err})")
+        self.running = True
+        # make sure audio really flows: the driver must start asking for buffers
+        import time
+        t0 = time.monotonic()
+        while self.callbacks == 0 and time.monotonic() - t0 < 2.5:
+            pump_messages()
+            time.sleep(0.01)
+        if self.callbacks == 0:
+            raise AsioError("the ASIO driver switched to DSD but never asked for audio (no buffer callbacks)")
+        log.info("native DSD running")
 
     def stop(self):
         if self.drv and self.running:

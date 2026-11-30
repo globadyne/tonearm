@@ -106,8 +106,19 @@ class AudioThread:
                 ctypes.windll.ole32.CoInitializeEx(None, 0x2)   # COINIT_APARTMENTTHREADED
             except Exception:
                 pass
+        import queue as _q
+        pump = None
+        if platform.system() == "Windows":
+            try:
+                from asio_dsd import pump_messages as pump
+            except Exception:
+                pump = None
         while True:
-            fn, box, done = self.q.get()
+            try:
+                fn, box, done = self.q.get(timeout=0.01 if pump else None)
+            except _q.Empty:
+                pump()          # ASIO drivers on this thread may need their window messages
+                continue
             try:
                 box["result"] = fn()
             except BaseException as e:      # handed back to the caller
