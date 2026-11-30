@@ -38,6 +38,13 @@ const time = (s) => {
 };
 const fmtClass = (f) => !f ? "" : f.startsWith("DS") ? "dsd" : /MP3|AAC|Vorbis|Opus/.test(f) ? "lossy" : /16\/(44\.1|48)$/.test(f) ? "" : "hires";
 const fmtChip = (f) => f ? `<span class="fmt ${fmtClass(f)}">${esc(f)}</span>` : "";
+/* Names are links everywhere: an artist goes to the artist page, an album title to the album. */
+const artistHref = (name) => `#/artist/${encodeURIComponent(name || "")}`;
+const albumHref = (id) => `#/album/${encodeURIComponent(id)}`;
+const artistLink = (name, cls = "lnk") => name ? `<a class="${cls}" href="${artistHref(name)}">${esc(name)}</a>` : "";
+const albumLink = (id, title, cls = "lnk") => id ? `<a class="${cls}" href="${albumHref(id)}">${esc(title)}</a>` : esc(title || "");
+/* "artist — album" for a track: both clickable (the artist page uses the album artist) */
+const trackSub = (t) => `${artistLink(t.album_artist || t.artist)}${t.album ? ` — ${albumLink(t.album_id, t.album)}` : ""}`;
 const art = (id, size = "s", v = "") => `/art/${encodeURIComponent(id)}?size=${size}${v ? `&v=${v}` : ""}`;
 const cover = (a, size = "s", cls = "cover") => a.has_art
   ? `<img class="${cls}" src="${art(a.id || a.album_id, size, a.art_v)}" alt="" loading="lazy">`
@@ -197,8 +204,9 @@ bindScrub($("#t-wave"), () => zone()?.now_playing?.duration);
 let lastWaveTrack = null;
 async function renderTransport() {
   const z = zone(), t = z?.now_playing;
-  $("#t-title").textContent = t ? t.title : z ? "Nothing playing" : "No zone selected";
-  $("#t-artist").textContent = t ? `${t.artist} — ${t.album}` : z ? z.name : "Tap the speaker icon to choose a zone";
+  // title opens the album, the artist opens the artist page
+  $("#t-title").innerHTML = t ? albumLink(t.album_id, t.title) : z ? "Nothing playing" : "No zone selected";
+  $("#t-artist").innerHTML = t ? trackSub(t) : z ? esc(z.name) : "Tap the speaker icon to choose a zone";
   // problems at the endpoint (device refused a format, player not responding) show here
   $("#t-artist").classList.toggle("t-error", !!z?.error);
   if (z?.error) $("#t-artist").textContent = z.error;
@@ -587,7 +595,7 @@ function renderZones() {
           <a href="#/album/${encodeURIComponent(np.album_id)}" class="zc-art"><img src="${art(np.album_id, "s")}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"></a>
           <div class="zc-text">
             <div class="zc-title">${esc(np.title)}</div>
-            <div class="muted small">${esc(np.artist)} — ${esc(np.album)}</div>
+            <div class="muted small">${trackSub(np)}</div>
             ${z.error ? `<div class="lk-err small">${esc(z.error)}</div>` : `<div class="faint small">${playing ? (z.state === "buffering" ? "Starting…" : esc(sp.output || "")) : "Paused"}</div>`}
             <div class="zc-bar"><span data-zpos="${esc(z.id)}" style="width:${np.duration ? Math.min(100, (z.position / np.duration) * 100) : 0}%"></span></div>
             <div class="zc-time faint small">${time(z.position)} / ${time(np.duration)}</div>
@@ -643,12 +651,12 @@ function setNav(name) {
 
 function albumCard(a) {
   const many = a.versions > 1;
-  return `<a class="card" href="#/album/${encodeURIComponent(a.id)}">
-    <div style="position:relative">${cover(a)}${many ? `<span class="stack-badge">${a.versions} versions</span>` : ""}</div>
-    <div class="t">${esc(a.title)}</div>
-    <div class="a">${esc(a.album_artist)}</div>
+  return `<div class="card">
+    <a class="card-art" href="${albumHref(a.id)}" aria-label="${esc(a.title)}, ${esc(a.album_artist)}">${cover(a)}${many ? `<span class="stack-badge">${a.versions} versions</span>` : ""}</a>
+    <a class="t" href="${albumHref(a.id)}" tabindex="-1">${esc(a.title)}</a>
+    ${artistLink(a.album_artist, "a")}
     <div class="m">${fmtChip(a.best_format)}${a.source_media ? `<span>${esc(a.source_media.split(" → ").pop())}</span>` : ""}${a.year ? `<span>${a.year}</span>` : ""}</div>
-  </a>`;
+  </div>`;
 }
 
 async function renderLibrary(artist) {
@@ -756,7 +764,7 @@ async function renderAlbum(id) {
   const provBits = [c.source_media, c.mastering?.engineer && `mastered by ${c.mastering.engineer}`,
     c.pressing?.catalog, c.transfer?.by && `transfer by ${c.transfer.by}`].filter(Boolean);
   view.innerHTML = `
-    <div class="album-head">
+    <div class="album-head" style="${a.has_art ? `--hero:url('${art(a.id, "s", a.art_v || "")}')` : ""}">
       <div class="cover-wrap">${cover(a, "l")}</div>
       <div class="album-info">
         <h1>${esc(a.title)}</h1>
@@ -998,7 +1006,7 @@ async function renderWork(workId) {
   }).join("");
 
   view.innerHTML = `<h1 style="margin:10px 0 2px">${esc(w.title)}</h1>
-    <div style="font-size:20px" class="muted">${esc(w.album_artist)}, ${w.versions.length} versions</div>
+    <div style="font-size:20px" class="muted">${artistLink(w.album_artist)}, ${w.versions.length} versions</div>
     <div class="versions" style="margin-top:20px">${cards}</div>
     <h2>Track by track</h2>
     <div class="toolbar"><label class="field" style="flex-direction:row;display:flex;align-items:center;gap:8px">Compare against
@@ -1032,11 +1040,11 @@ async function renderSearch(q) {
   const r = await api(`/api/search?q=${encodeURIComponent(q)}`);
   view.innerHTML = `<h1 style="margin:10px 0 12px">Results for “${esc(q)}”</h1>
     ${r.artists.length ? `<h2>Artists</h2><ul class="list">${r.artists.map((a) => `<li><a class="grow" href="#/artist/${encodeURIComponent(a.key)}">${esc(a.name)}</a></li>`).join("")}</ul>` : ""}
-    ${r.albums.length ? `<h2>Albums</h2><div class="grid">${r.albums.map((a) => albumCard(a).replace("</a>", a.match ? `<div class="why">${esc(a.match)}</div></a>` : "</a>")).join("")}</div>` : ""}
+    ${r.albums.length ? `<h2>Albums</h2><div class="grid">${r.albums.map((a) => albumCard(a).replace(/<\/div>\s*$/, a.match ? `<div class="why">${esc(a.match)}</div></div>` : "</div>")).join("")}</div>` : ""}
     ${r.tracks.length ? `<h2>Tracks</h2><table class="tracks"><tbody>${r.tracks.map((t) => `<tr data-track="${t.id}" data-album="${esc(t.album_id)}">
-      <td class="ti">${esc(t.title)}<small>${esc(t.artist)} — ${esc(t.album)}</small></td><td class="r hide-s">${fmtChip(t.format)}</td><td class="r">${time(t.duration)}</td></tr>`).join("")}</tbody></table>` : ""}
+      <td class="ti">${esc(t.title)}<small>${trackSub(t)}</small></td><td class="r hide-s">${fmtChip(t.format)}</td><td class="r">${time(t.duration)}</td></tr>`).join("")}</tbody></table>` : ""}
     ${!r.artists.length && !r.albums.length && !r.tracks.length ? `<div class="empty"><p>Nothing matches. Search covers titles, artists, composers, labels, catalog numbers, editions, source media, mastering engineers and your provenance notes.</p></div>` : ""}`;
-  view.querySelectorAll("tr[data-track]").forEach((tr) => tr.onclick = () => play({ track_ids: [+tr.dataset.track] }));
+  view.querySelectorAll("tr[data-track]").forEach((tr) => tr.onclick = (e) => { if (!e.target.closest("a")) play({ track_ids: [+tr.dataset.track] }); });
 }
 
 async function renderQueue() {
@@ -1049,9 +1057,9 @@ async function renderQueue() {
     <p class="muted">On ${esc(z.name)}</p>
     ${q.tracks.length ? `<ul class="list">${q.tracks.map((t, i) => `
       <li class="${i === q.index ? "current" : ""}">
-        ${t.album_id ? `<img class="thumb" src="${art(t.album_id)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">` : ""}
-        <button class="grow" data-jump="${i}" style="background:none;border:0;text-align:left;padding:0;min-width:0">
-          <div>${esc(t.title)}</div><div class="faint" style="font-size:14px">${esc(t.artist)} — ${esc(t.album)}</div></button>
+        ${t.album_id ? `<a href="${albumHref(t.album_id)}" tabindex="-1"><img class="thumb" src="${art(t.album_id)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"></a>` : ""}
+        <span class="grow" style="min-width:0"><button data-jump="${i}" style="background:none;border:0;text-align:left;padding:0;min-width:0;display:block">
+          <div>${esc(t.title)}</div></button><div class="faint small">${trackSub(t)}</div></span>
         ${fmtChip(t.format)}
         <span class="faint">${time(t.duration)}</span>
         ${i !== q.index ? `<button class="x" data-rm="${i}" aria-label="Remove ${esc(t.title)}">✕</button>` : `<span style="width:28px"></span>`}
@@ -1078,7 +1086,7 @@ async function renderNow() {
     <div class="np-art">${album ? cover(album, "l") : ""}</div>
     <div class="np-main">
       <h1 class="np-title">${esc(t.title)}</h1>
-      <div class="np-artist">${esc(t.artist)}</div>
+      <div class="np-artist">${artistLink(t.album_artist || t.artist)}${t.album_artist && t.artist !== t.album_artist ? `<span class="muted small"> · ${esc(t.artist)}</span>` : ""}</div>
       <div class="np-album"><a href="#/album/${encodeURIComponent(t.album_id)}">${esc(t.album)}</a>${album?.versions > 1 ? `<a href="#/work/${encodeURIComponent(album.work_id)}">${album.versions} versions</a>` : ""}</div>
       ${album ? lineageHTML(album.curation.lineage) : ""}
       ${errBox}
@@ -1287,10 +1295,28 @@ async function route() {
 }
 window.addEventListener("hashchange", route);
 
+/* Back: the desktop app has no browser toolbar, so pages deeper than the
+   main sections get a back button. */
+let navDepth = 0;
+window.addEventListener("hashchange", () => { navDepth++; updateBack(); });
+function updateBack() {
+  const deep = /^#\/(album|artist|work|search)\//.test(location.hash);
+  const b = $("#back");
+  if (b) b.hidden = !deep;
+}
+document.addEventListener("click", (e) => {
+  if (e.target.closest("#back")) { navDepth > 0 && history.length > 1 ? history.back() : (location.hash = "#/"); }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.altKey && e.key === "ArrowLeft") history.back();
+  if (e.altKey && e.key === "ArrowRight") history.forward();
+});
+
 (async function init() {
   applyTheme(store.get("theme", null));
   try { const s = await api("/api/stats"); S.stats = s.library; S.media = s.source_media; } catch {}
   railStats();
   connect();
   route();
+  updateBack();
 })();

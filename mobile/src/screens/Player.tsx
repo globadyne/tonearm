@@ -94,7 +94,9 @@ export function NowPlaying() {
         </View>
         <View style={{ width: "100%", maxWidth: 520, alignItems: "center", gap: 4 }}>
           <T size={26} weight="title" numberOfLines={2} style={{ textAlign: "center" }}>{np.title}</T>
-          <T size={16} numberOfLines={1}>{np.artist}</T>
+          <Pressable onPress={() => nav.push("Artist", { name: np.album_artist || np.artist })}>
+            <T size={16} numberOfLines={1}>{np.artist}</T>
+          </Pressable>
           <View style={{ flexDirection: "row", gap: 12 }}>
             <Pressable onPress={() => nav.push("Album", { id: np.album_id })}><Muted size={14} numberOfLines={1}>{np.album}</Muted></Pressable>
             {album?.versions > 1 ? <Pressable onPress={() => nav.push("Work", { id: album.work_id })}><Muted size={14}>{album.versions} versions</Muted></Pressable> : null}
@@ -220,7 +222,11 @@ export function Queue() {
               <View style={{ width: 42 }}><Cover album={{ id: tr.album_id, has_art: 1, title: tr.album }} radius={3} /></View>
               <View style={{ flex: 1 }}>
                 <T weight={cur ? "semibold" : "body"} color={cur ? t.accent : undefined} numberOfLines={1}>{tr.title}</T>
-                <Faint size={13} numberOfLines={1}>{tr.artist} — {tr.album}</Faint>
+                <Faint size={13} numberOfLines={1}>
+                  <Faint size={13} onPress={() => nav.push("Artist", { name: tr.album_artist || tr.artist })}>{tr.artist}</Faint>
+                  {" — "}
+                  <Faint size={13} onPress={() => nav.push("Album", { id: tr.album_id })}>{tr.album}</Faint>
+                </Faint>
               </View>
               <Chip format={tr.format} />
               <Faint size={13}>{time(tr.duration)}</Faint>

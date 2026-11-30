@@ -40,7 +40,7 @@ export function Chip({ format }: { format?: string }) {
   );
 }
 
-export function Cover({ album, size = "s", style, radius = 4 }: { album: any; size?: "s" | "l"; style?: ViewStyle; radius?: number }) {
+export function Cover({ album, size = "s", style, radius = 10 }: { album: any; size?: "s" | "l"; style?: ViewStyle; radius?: number }) {
   const t = useTheme();
   const letter = (album?.title || "?").replace(/^the\s+/i, "").charAt(0).toUpperCase();
   return (
@@ -80,7 +80,7 @@ export function Button({ label, icon, onPress, primary, ghost, style }: { label?
   return (
     <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={label}
       style={({ pressed }) => [{
-        flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8,
+        flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 14, paddingVertical: 9, borderRadius: 999,
         borderWidth: 1, borderColor: primary ? t.accent : t.line,
         backgroundColor: primary ? t.accent : ghost ? "transparent" : t.surface, opacity: pressed ? 0.7 : 1,
       }, style]}>

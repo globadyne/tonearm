@@ -84,7 +84,7 @@ export function Work({ id }: { id: string }) {
           const sp = v.is_reference ? null : speedText(cmp);
           const flag = cmp.speed_pct != null && Math.abs(cmp.speed_pct) >= 0.3;
           return (
-            <View key={v.id} style={{ width: cols === 2 ? "48.8%" : "100%", backgroundColor: t.surface, borderWidth: 1, borderColor: v.preferred ? t.accentDim : t.line, borderRadius: 10, padding: 12, gap: 8 }}>
+            <View key={v.id} style={{ width: cols === 2 ? "48.8%" : "100%", backgroundColor: t.surface, borderWidth: 1, borderColor: v.preferred ? t.accentDim : t.line, borderRadius: 18, padding: 14, gap: 8 }}>
               <Pressable onPress={() => nav.push("Album", { id: v.id })} style={{ flexDirection: "row", gap: 12, alignItems: "center" }}>
                 <View style={{ width: 64 }}><Cover album={v} radius={3} /></View>
                 <View style={{ flex: 1, gap: 3 }}>

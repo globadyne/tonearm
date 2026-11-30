@@ -13,6 +13,7 @@ import Connect from "./src/screens/Connect";
 import Library from "./src/screens/Library";
 import Album from "./src/screens/Album";
 import { VersionsIndex, Work } from "./src/screens/Versions";
+import Artist from "./src/screens/Artist";
 import { MiniPlayer, NowPlaying, Queue } from "./src/screens/Player";
 import { SettingsSheet, ZoneSheet } from "./src/screens/Sheets";
 
@@ -31,6 +32,7 @@ function Screen() {
     case "Album": return <Album key={r.key} id={r.params.id} />;
     case "VersionsIndex": return <VersionsIndex />;
     case "Work": return <Work key={r.key} id={r.params.id} />;
+    case "Artist": return <Artist key={r.key} name={r.params.name} />;
     case "Queue": return <Queue />;
     case "NowPlaying": return <NowPlaying />;
     default: return null;
@@ -74,7 +76,7 @@ function Toast() {
   if (!msg) return null;
   return (
     <Animated.View pointerEvents="none" style={{ position: "absolute", left: 0, right: 0, bottom: 140, alignItems: "center", opacity: op }}>
-      <View style={{ backgroundColor: t.text, paddingHorizontal: 14, paddingVertical: 9, borderRadius: 8, maxWidth: "90%" }}>
+      <View style={{ backgroundColor: t.text, paddingHorizontal: 14, paddingVertical: 9, borderRadius: 999, maxWidth: "90%" }}>
         <T color={t.bg} weight="medium">{msg}</T>
       </View>
     </Animated.View>

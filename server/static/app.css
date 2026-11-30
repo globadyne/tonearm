@@ -6,7 +6,8 @@
   --amber: #f0b54a; --amber-dim: #8a6a33; --rose: #d4877e; --paper: #ede4d6;
   --wave-bg: #4a3e33; --focus: #f0b54a;
   --on-accent: #1c1713; --play-bg: #ede4d6; --play-fg: #1c1713; --overlay: rgba(28,23,19,.85);
-  --radius-s: 4px; --radius-m: 8px;
+  --radius-s: 8px; --radius-m: 14px; --radius-l: 20px;
+  --shadow-s: 0 2px 8px rgba(0,0,0,.22); --shadow: 0 12px 32px rgba(0,0,0,.32);
   --title: "Barlow Condensed", "Arial Narrow", sans-serif;
   --body: "Barlow", system-ui, sans-serif;
   --transport-h: 116px;
@@ -546,3 +547,118 @@ h2.all-albums { margin-top: 18px; }
 .zc-vol { flex: 1; display: flex; padding: 0 6px; min-width: 0; }
 .zc-vol input { width: 100%; accent-color: var(--amber); }
 .zone .zone-np { max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+
+/* =====================================================================
+   Modern pass: rounder shapes, softer depth, links on every name.
+   Placed last so it refines the rules above without rewriting them.
+   ===================================================================== */
+:root[data-theme="light"], :root[data-theme="vintage"] { --shadow-s: 0 2px 8px rgba(40,30,20,.10); --shadow: 0 12px 30px rgba(40,30,20,.14); }
+@media (prefers-color-scheme: light) { :root:not([data-theme]) { --shadow-s: 0 2px 8px rgba(40,30,20,.10); --shadow: 0 12px 30px rgba(40,30,20,.14); } }
+
+body {
+  background:
+    radial-gradient(1100px 520px at 75% -8%, color-mix(in srgb, var(--amber) 7%, transparent), transparent 70%),
+    var(--bg);
+  background-attachment: fixed;
+}
+
+/* names as links: quiet until you point at them */
+.lnk, .card .a, .card .t { color: inherit; }
+.lnk:hover, .card a.a:hover, .card a.t:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
+.t-meta .lnk:hover { color: var(--text); }
+
+/* top bar: frosted, with a back button on deeper pages */
+.topbar {
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter: saturate(1.4) blur(14px); -webkit-backdrop-filter: saturate(1.4) blur(14px);
+  margin: 0 -16px; padding: 12px 16px 10px;
+}
+@media (min-width: 900px) { .topbar { margin: 0 -28px; padding: 14px 28px 12px; } }
+.back-btn {
+  width: 38px; height: 38px; flex: none; border-radius: 50%; display: grid; place-items: center;
+  border: 1px solid var(--line); background: var(--surface); color: var(--text);
+}
+.back-btn:hover { background: var(--surface-2); }
+.search { border-radius: 999px; padding: 9px 16px; }
+.zone-btn { border-radius: 999px; padding: 8px 14px; background: var(--surface); }
+.zone-btn:hover { background: var(--surface-2); }
+
+/* sidebar */
+@media (min-width: 900px) {
+  .rail { background: color-mix(in srgb, var(--surface) 45%, transparent); border-right-color: color-mix(in srgb, var(--line) 70%, transparent); }
+  .rail a { border-radius: 12px; padding: 9px 12px; transition: background .15s, color .15s; }
+  .rail a[aria-current="page"] { background: color-mix(in srgb, var(--amber) 14%, var(--surface)); color: var(--text); }
+}
+
+/* buttons, chips, inputs */
+.btn { border-radius: 999px; padding: 8px 15px; transition: background .15s, border-color .15s, transform .1s; }
+.btn:active { transform: scale(.97); }
+.btn.primary { box-shadow: 0 4px 14px color-mix(in srgb, var(--amber) 30%, transparent); }
+.btn.primary:hover { filter: brightness(1.06); }
+details.menu > summary { border-radius: 999px; }
+.menu-pop { border-radius: 14px; box-shadow: var(--shadow); }
+.menu-pop button { border-radius: 9px; }
+.seg { border-radius: 999px; }
+.seg button { padding-left: 14px; padding-right: 14px; }
+select, input[type=text], input[type=url], input[type=password], textarea { border-radius: 10px; }
+.chip, .fmt { border-radius: 6px; }
+.stack-badge { border-radius: 999px; padding: 2px 9px; backdrop-filter: blur(6px); }
+
+/* album cards */
+.card { position: relative; }
+.card-art { display: block; position: relative; border-radius: 12px; }
+.card .cover, .shelf .cover { border-radius: 12px; box-shadow: var(--shadow-s); transition: transform .2s ease, box-shadow .2s ease; }
+.card:hover .cover { transform: translateY(-3px); box-shadow: var(--shadow); }
+.card .t { display: -webkit-box; margin-top: 10px; }
+.card .a { display: block; }
+.grid { gap: 22px 18px; }
+
+/* lists */
+.list li { border-radius: 12px; padding-left: 8px; padding-right: 8px; border-bottom-color: color-mix(in srgb, var(--line) 60%, transparent); }
+.list li:hover { background: color-mix(in srgb, var(--surface) 70%, transparent); }
+.list .thumb { border-radius: 8px; }
+.tracks tr:hover td { background: color-mix(in srgb, var(--surface) 70%, transparent); }
+.tracks td:first-child { border-top-left-radius: 10px; border-bottom-left-radius: 10px; }
+.tracks td:last-child { border-top-right-radius: 10px; border-bottom-right-radius: 10px; }
+
+/* album page: the cover, blurred, as a backdrop */
+.album-head { position: relative; isolation: isolate; padding: 22px; margin: 8px -6px 18px; border-radius: var(--radius-l); overflow: hidden; }
+.album-head::before {
+  content: ""; position: absolute; inset: -40px; z-index: -1; background: var(--hero, none) center / cover;
+  filter: blur(48px) saturate(1.3); opacity: .38; transform: scale(1.1);
+}
+.album-head::after { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(180deg, transparent 30%, color-mix(in srgb, var(--bg) 70%, transparent)); }
+.album-head .cover { border-radius: 14px; box-shadow: var(--shadow); }
+
+/* now playing */
+.np-art .cover { border-radius: 18px; box-shadow: var(--shadow); }
+.np-ctl .play { box-shadow: 0 8px 22px color-mix(in srgb, var(--amber) 35%, transparent); }
+details.drawer { border-top-color: color-mix(in srgb, var(--line) 70%, transparent); }
+
+/* floating player bar */
+.transport {
+  left: 10px; right: 10px; bottom: calc(64px + env(safe-area-inset-bottom));
+  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent); border-radius: 18px;
+  background: color-mix(in srgb, var(--surface) 86%, transparent);
+  backdrop-filter: saturate(1.4) blur(18px); -webkit-backdrop-filter: saturate(1.4) blur(18px);
+  box-shadow: var(--shadow); padding: 8px 16px 6px;
+}
+@media (min-width: 900px) { .transport { left: 206px; right: 14px; bottom: 12px; } .main { padding-bottom: calc(var(--transport-h) + 44px); } }
+.t-art { border-radius: 8px; }
+.tabbar { background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+
+/* sheets, panels, zone cards */
+.sheet { border-radius: 22px 22px 0 0; }
+@media (min-width: 900px) { .sheet { border-radius: var(--radius-l); box-shadow: var(--shadow); } }
+.zone { border-radius: 12px; }
+.panel, .zone-card { border-radius: var(--radius-l); }
+.zone-card { box-shadow: var(--shadow-s); }
+.zc-art, .zc-art img { border-radius: 12px; }
+.toast { border-radius: 999px; padding: 10px 18px; box-shadow: var(--shadow); }
+
+@media (prefers-reduced-motion: reduce) {
+  .card .cover, .btn { transition: none; }
+  .card:hover .cover { transform: none; }
+}
+.back-btn[hidden], [hidden] { display: none !important; }

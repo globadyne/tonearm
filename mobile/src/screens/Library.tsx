@@ -34,7 +34,9 @@ export function AlbumCard({ a, width, why }: { a: any; width: number; why?: stri
         ) : null}
       </View>
       <T weight="semibold" numberOfLines={2} style={{ marginTop: 7, lineHeight: 19 }}>{a.title}</T>
-      <Muted size={13} numberOfLines={1}>{a.album_artist}</Muted>
+      <Pressable onPress={() => nav.push("Artist", { name: a.album_artist })} hitSlop={4}>
+        <Muted size={13} numberOfLines={1}>{a.album_artist}</Muted>
+      </Pressable>
       <View style={{ flexDirection: "row", gap: 6, alignItems: "center", marginTop: 4, flexWrap: "wrap" }}>
         <Chip format={a.best_format} />
         {a.edition ? <Faint size={12} numberOfLines={1} style={{ flexShrink: 1 }}>{a.edition}</Faint> : src ? <Faint size={12}>{src}</Faint> : null}
@@ -96,7 +98,7 @@ export default function Library() {
         <Pressable onPress={nav.openZones} hitSlop={8} accessibilityLabel="Choose zone"><Icon name="radio-outline" color={t.accent} /></Pressable>
         <Pressable onPress={nav.openSettings} hitSlop={8} accessibilityLabel="Settings"><Icon name="settings-outline" /></Pressable>
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: t.surface, borderWidth: 1, borderColor: t.line, borderRadius: 10, paddingHorizontal: 10 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: t.surface, borderWidth: 1, borderColor: t.line, borderRadius: 999, paddingHorizontal: 14 }}>
         <Icon name="search" size={18} color={t.faint} />
         <TextInput value={q} onChangeText={setQ} placeholder="Albums, artists, catalog no., engineer…" placeholderTextColor={t.faint}
           autoCorrect={false} clearButtonMode="while-editing" returnKeyType="search"

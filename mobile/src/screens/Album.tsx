@@ -65,7 +65,9 @@ export default function Album({ id }: { id: string }) {
         <View style={{ width: wide ? 220 : "62%", alignSelf: wide ? "auto" : "center" }}><Cover album={a} size="l" /></View>
         <View style={{ flex: wide ? 1 : undefined, gap: 6 }}>
           <T size={28} weight="title" style={{ lineHeight: 30 }}>{a.title}</T>
-          <T size={17}>{a.album_artist}</T>
+          <Pressable onPress={() => nav.push("Artist", { name: a.album_artist })} style={{ alignSelf: "flex-start" }}>
+            <T size={17} color={t.accent}>{a.album_artist}</T>
+          </Pressable>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12, alignItems: "center", marginTop: 4 }}>
             <Chip format={a.best_format} />
             {a.year ? <T size={14}>{a.year}{a.original_year && a.original_year !== a.year ? <Faint size={14}> (orig. {a.original_year})</Faint> : null}</T> : null}
