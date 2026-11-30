@@ -742,13 +742,18 @@ async def upsampled(name: str, request: Request, z: str = "", q: int = -1):
         cur = zone.track_at(q)
         if cur and cur["id"] == track_id:
             prev, nxt = zone.track_at(q - 1) if q > 0 else None, zone.track_at(q + 1)
+    from . import eq as eqmod
     s = dsp.settings(z) if z else dict(dsp.DEFAULTS)
+    kind = "wav" if name.endswith(".wav") else "dff"
+    eqc = eqmod.engine_config(z) if z else None
+    if kind == "wav" and not eqc:
+        raise HTTPException(404)
     try:
-        p = await upstream.plan(t, prev, nxt, s)
+        p = await upstream.plan(t, prev, nxt, s, eqc, kind)
     except Exception as e:
         log.warning("upsampled stream for %s: %s", track_id, e)
         raise HTTPException(500, "can't prepare this track")
-    mime = "audio/x-dff"
+    mime = "audio/x-dff" if kind == "dff" else "audio/wav"
     headers = _dlna_headers(mime)
     start, end, status = 0, p.size - 1, 200
     rng = request.headers.get("range")
@@ -767,7 +772,7 @@ async def upsampled(name: str, request: Request, z: str = "", q: int = -1):
     headers["Content-Length"] = str(end - start + 1)
     if request.method == "HEAD":
         return Response(status_code=status, headers=headers, media_type=mime)
-    key = (track_id, z, q, json.dumps(s, sort_keys=True))
+    key = (track_id, z, q, kind, json.dumps(s, sort_keys=True), eqc)
     return StreamingResponse(upstream.stream(p, start, end, key), status_code=status, headers=headers, media_type=mime)
 
 
@@ -832,6 +837,83 @@ async def zone_dsp_set(zone_id: str, request: Request):
         # the setting is saved either way; it applies from the next track you play
         log.exception("couldn't restart %s with new upsampling settings", z.name)
     return s
+
+
+# ---------------- EQ and room correction ----------------
+EQ_KINDS = ("agent", "upnp")      # zones where Tonearm can process the audio
+
+
+def _eq_view(z) -> dict:
+    from . import dsp, eq as eqmod
+    s = eqmod.settings(z.id)
+    rate = 96000.0
+    return {"settings": s, "supported": z.kind in EQ_KINDS, "available": bool(dsp.engine_path()),
+            "response": eqmod.response(s, rate), "effective_preamp": eqmod.effective_preamp(s),
+            "active": eqmod.active(s), "filters": eqmod.filters(), "types": list(eqmod.TYPES)}
+
+
+@app.get("/api/zones/{zone_id}/eq")
+def zone_eq(zone_id: str):
+    return _eq_view(_zone(zone_id))
+
+
+@app.put("/api/zones/{zone_id}/eq")
+async def zone_eq_set(zone_id: str, request: Request):
+    """Change a zone's EQ; if it's playing, carry on from the same spot with it."""
+    from . import eq as eqmod
+    z = _zone(zone_id)
+    if z.kind not in EQ_KINDS:
+        raise HTTPException(400, "EQ works on Tonearm players and network streamers")
+    eqmod.save(zone_id, await request.json())
+    try:
+        if z.state in ("playing", "buffering") and z.track_at(z.index):
+            await z.start(z.index, z.current_position())
+    except Exception:
+        log.exception("couldn't restart %s with new EQ", z.name)
+    return _eq_view(z)
+
+
+@app.post("/api/eq/response")
+async def eq_response(request: Request):
+    """Response curve for unsaved settings (the editor's live preview)."""
+    from . import eq as eqmod
+    body = await request.json()
+    s = {**eqmod.DEFAULTS, **body}
+    s["bands"] = [b for b in (eqmod._clean_band(x) for x in body.get("bands", [])) if b]
+    return {"response": eqmod.response(s), "effective_preamp": eqmod.effective_preamp(s)}
+
+
+@app.post("/api/eq/import")
+async def eq_import(request: Request):
+    """Parametric EQ from REW / AutoEQ / Equalizer APO text."""
+    from . import eq as eqmod
+    text = (await request.body()).decode("utf-8", errors="ignore")
+    out = eqmod.import_text(text)
+    if not out["bands"] and not out["preamp"]:
+        raise HTTPException(400, "No filters found. Paste lines like: Filter 1: ON PK Fc 100 Hz Gain -3 dB Q 1.4")
+    return out
+
+
+@app.put("/api/eq/filters")
+async def eq_filter_upload(request: Request, name: str = "filter.wav"):
+    """Upload a room-correction filter (impulse response WAV) as the request body."""
+    from . import eq as eqmod
+    body = await request.body()
+    if len(body) > 200 * 1024 * 1024:
+        raise HTTPException(413, "That file is over 200 MB")
+    try:
+        return eqmod.store_filter(name, body)
+    except ValueError as e:
+        raise HTTPException(400, f"Not a usable filter: {e}")
+
+
+@app.delete("/api/eq/filters/{name}")
+def eq_filter_delete(name: str):
+    from . import eq as eqmod
+    p = eqmod.CONV_DIR / Path(name).name
+    if p.exists():
+        p.unlink()
+    return {"ok": True}
 
 
 @app.post("/api/zones/{zone_id}/play")

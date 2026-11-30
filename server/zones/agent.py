@@ -28,6 +28,7 @@ import json
 import logging
 
 from .. import dsp
+from .. import eq as eqmod
 from ..stream import Program
 from .base import Zone
 
@@ -88,7 +89,9 @@ class AgentZone(Zone):
         await self._send_json({"type": "flush", "session": self.session})
         self._feeder = asyncio.create_task(self._feed(Program(self.track_at, "native", index, position,
                                                               rates=self.rates, dsd_rates=self.dsd_rates,
-                                                              upsample=dsp.settings(self.id)),
+                                                              upsample=dsp.settings(self.id),
+                                                              eq=eqmod.engine_config(self.id),
+                                                              eq_label=eqmod.describe(eqmod.settings(self.id))),
                                                       self.session))
         asyncio.create_task(self._watchdog(self.session))
         self.notify()

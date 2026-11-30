@@ -4,12 +4,16 @@
 //!   tonearm-dsp --in-rate 44100 --channels 2 --dsd DSD256 \
 //!               --filter poly-sinc-mp --modulator sdm7 [--gain-db 0]
 //!   tonearm-dsp --list        (filters and modulators as JSON)
+//!   ... [--eq eq.json]        parametric EQ / convolution / preamp before upsampling
+//!   tonearm-dsp --out pcm --format s24le --in-rate 96000 --channels 2 --eq eq.json
+//!                             EQ only: PCM out at the input rate (dithered to 16/24 bit)
 //!
 //! Pipeline per channel:  input --[long sinc, L/M]--> 705.6 kHz
 //!                              --[short sinc, xN]--> DSD rate --> modulator
 //! Output is trimmed for the filters' delay and padded at the end, so N seconds in
 //! gives exactly N seconds out: consecutive tracks line up sample for sample.
 
+mod eq;
 mod filters;
 mod modulator;
 
@@ -51,6 +55,8 @@ fn dsd_rate(name: &str) -> Option<u64> {
 }
 
 struct Chain {
+    eq: Option<eq::ChannelEq>,
+    e: Vec<f64>,
     s1: Option<Resampler>,
     s2: Resampler,
     m: Modulator,
@@ -64,6 +70,10 @@ impl Chain {
     fn run(&mut self, input: &[f64]) {
         self.a.clear();
         self.b.clear();
+        let input: &[f64] = match &mut self.eq {
+            Some(q) => { self.e.clear(); q.process(input, &mut self.e); &self.e }
+            None => input,
+        };
         let mid: &[f64] = match &mut self.s1 {
             Some(s1) => { s1.process(input, &mut self.a); &self.a }
             None => input,
@@ -95,6 +105,19 @@ fn main() {
     }
     let in_rate: u64 = arg(&args, "--in-rate").and_then(|v| v.parse().ok()).unwrap_or(44_100);
     let ch: usize = arg(&args, "--channels").and_then(|v| v.parse().ok()).unwrap_or(2);
+    let eq_cfg: Option<eq::EqConfig> = arg(&args, "--eq").map(|p| {
+        let t = std::fs::read_to_string(&p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
+        serde_json::from_str(&t).unwrap_or_else(|e| die(&format!("{p}: {e}")))
+    });
+    let make_eq = || -> Option<eq::Eq> {
+        let cfg = eq_cfg.as_ref()?;
+        let q = eq::Eq::new(cfg, in_rate, ch).unwrap_or_else(|e| die(&format!("EQ: {e}")));
+        if q.active() { Some(q) } else { None }
+    };
+    if arg(&args, "--out").as_deref() == Some("pcm") {
+        let fmt = arg(&args, "--format").unwrap_or_else(|| "s24le".into());
+        return pcm_only(in_rate, ch, make_eq(), &fmt);
+    }
     let dsd_name = arg(&args, "--dsd").unwrap_or_else(|| "DSD256".into());
     let fid = arg(&args, "--filter").unwrap_or_else(|| "poly-sinc-mp".into());
     let mid_name = arg(&args, "--modulator").unwrap_or_else(|| "sdm7".into());
@@ -125,14 +148,18 @@ fn main() {
     let h2 = lowpass(n2, 353_000.0 / fs2, kaiser_beta(150.0), l2 as f64);
 
     let scale = 0.5 * 10f64.powf(gain_db / 20.0);   // PCM full scale -> SACD 0 dB (50% modulation)
-    let mut chains: Vec<Chain> = (0..ch).map(|_| {
+    let eqs = make_eq();
+    let eq_tail = eqs.as_ref().map(|q| q.tail as u64).unwrap_or(0);
+    let eq_summary = eqs.as_ref().map(|q| format!(", EQ: {}", q.summary)).unwrap_or_default();
+    let mut eq_chans: Vec<Option<eq::ChannelEq>> = match eqs { Some(q) => q.chans.into_iter().map(Some).collect(), None => (0..ch).map(|_| None).collect() };
+    let mut chains: Vec<Chain> = (0..ch).map(|c| {
         let s1 = s1_proto.as_ref().map(|(h, l, m)| Resampler::new(h, *l, *m, !spec.min_phase));
         let s2 = Resampler::new(&h2, l2, 1, true);
         let delay = s1.as_ref().map(|s| s.delay_out * l2 as f64).unwrap_or(0.0) + s2.delay_out;
-        Chain { s1, s2, m: Modulator::new(&design), trim: delay.round() as u64, a: vec![], b: vec![], bits: vec![] }
+        Chain { eq: eq_chans[c].take(), e: vec![], s1, s2, m: Modulator::new(&design), trim: delay.round() as u64, a: vec![], b: vec![], bits: vec![] }
     }).collect();
     let taps1 = s1_proto.as_ref().map(|(h, _, _)| h.len()).unwrap_or(0);
-    eprintln!("tonearm-dsp: {in_rate} Hz x{ch} -> {dsd_name}, {} ({} taps) + {} taps, {} ({} order), in-band noise {:.0} dB",
+    eprintln!("tonearm-dsp: {in_rate} Hz x{ch} -> {dsd_name}, {} ({} taps) + {} taps, {} ({} order), in-band noise {:.0} dB{eq_summary}",
         spec.name, taps1, h2.len(), mid_name, design.order, design.noise_20k_db);
 
     let stdin = io::stdin();
@@ -175,7 +202,7 @@ fn main() {
 
         if eof && nframes == 0 {
             // push silence through until the filters have emptied
-            let left = *flush_left.get_or_insert(in_rate);    // up to 1 s of padding
+            let left = *flush_left.get_or_insert(in_rate + eq_tail);    // up to 1 s of padding, plus the EQ's delay
             if left == 0 { break; }
             let n = left.min(BLOCK as u64) as usize;
             for p in planar.iter_mut() { p.resize(n, 0.0); }
@@ -213,6 +240,99 @@ fn main() {
     }
     if resets > 0 {
         eprintln!("tonearm-dsp: modulator overloaded {resets} times (reduce the level with --gain-db)");
+    }
+}
+
+/// EQ only: PCM in, PCM out at the same rate, dithered (TPDF) to 16 or 24 bit.
+fn pcm_only(rate: u64, ch: usize, eqs: Option<eq::Eq>, fmt: &str) -> () {
+    let (width, int_bits): (usize, u32) = match fmt {
+        "s16le" => (2, 16), "s24le" => (3, 24), "s32le" => (4, 32), "f32le" => (4, 0), "f64le" => (8, 0),
+        _ => die(&format!("unknown format {fmt}")),
+    };
+    let tail = eqs.as_ref().map(|q| q.tail).unwrap_or(0) as u64;
+    if let Some(q) = &eqs { eprintln!("tonearm-dsp: {rate} Hz x{ch} PCM {fmt}, EQ: {}", q.summary); }
+    let mut chans: Vec<Option<eq::ChannelEq>> = match eqs { Some(q) => q.chans.into_iter().map(Some).collect(), None => (0..ch).map(|_| None).collect() };
+    let stdin = io::stdin();
+    let mut rd = stdin.lock();
+    let mut wr = BufWriter::with_capacity(1 << 20, io::stdout().lock());
+    const BLOCK: usize = 8192;
+    let frame = ch * 8;
+    let mut raw = vec![0u8; BLOCK * frame];
+    let mut pending = 0usize;
+    let (mut frames_in, mut frames_out) = (0u64, 0u64);
+    let mut planar: Vec<Vec<f64>> = vec![vec![]; ch];
+    let mut outs: Vec<std::collections::VecDeque<f64>> = vec![Default::default(); ch];
+    let mut tmp = vec![];
+    let (mut eof, mut flush_left) = (false, None::<u64>);
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut clips = 0u64;
+    let mut peak = 0f64;
+    let full = if int_bits > 0 { (1u64 << (int_bits - 1)) as f64 } else { 1.0 };
+    let mut rand = move || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng >> 11) as f64 / (1u64 << 53) as f64 };
+    loop {
+        if !eof {
+            while pending < raw.len() {
+                match rd.read(&mut raw[pending..]) {
+                    Ok(0) => { eof = true; break; }
+                    Ok(n) => pending += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => die(&format!("read: {e}")),
+                }
+            }
+        }
+        let n = pending / frame;
+        for p in planar.iter_mut() { p.clear(); }
+        for f in 0..n {
+            for c in 0..ch {
+                let o = (f * ch + c) * 8;
+                planar[c].push(f64::from_le_bytes(raw[o..o + 8].try_into().unwrap()));
+            }
+        }
+        raw.copy_within(n * frame..pending, 0);
+        pending -= n * frame;
+        frames_in += n as u64;
+        if eof && n == 0 {
+            let left = *flush_left.get_or_insert(tail + 1);
+            if left == 0 { break; }
+            let k = left.min(BLOCK as u64) as usize;
+            for p in planar.iter_mut() { p.resize(k, 0.0); }
+            flush_left = Some(left - k as u64);
+        }
+        for c in 0..ch {
+            match &mut chans[c] {
+                Some(q) => { tmp.clear(); q.process(&planar[c], &mut tmp); outs[c].extend(tmp.iter()); }
+                None => outs[c].extend(planar[c].iter()),
+            }
+        }
+        let avail = outs.iter().map(|o| o.len()).min().unwrap_or(0) as u64;
+        let k = avail.min(frames_in - frames_out) as usize;
+        if k > 0 {
+            let mut buf = Vec::with_capacity(k * ch * width);
+            for _ in 0..k {
+                for o in outs.iter_mut() {
+                    let x = o.pop_front().unwrap();
+                    peak = peak.max(x.abs());
+                    match int_bits {
+                        0 if width == 4 => buf.extend_from_slice(&(x as f32).to_le_bytes()),
+                        0 => buf.extend_from_slice(&x.to_le_bytes()),
+                        bits => {
+                            let d = if bits < 32 { rand() - rand() } else { 0.0 };    // TPDF, 1 LSB
+                            let mut v = (x * full + d).round();
+                            if v > full - 1.0 || v < -full { clips += 1; v = v.clamp(-full, full - 1.0); }
+                            let v = v as i64;
+                            buf.extend_from_slice(&v.to_le_bytes()[..width]);
+                        }
+                    }
+                }
+            }
+            if wr.write_all(&buf).is_err() { return; }
+            frames_out += k as u64;
+        }
+        if eof && frames_out >= frames_in { break; }
+    }
+    let _ = wr.flush();
+    if clips > 0 {
+        eprintln!("tonearm-dsp: clipped {clips} samples (peak {:+.1} dBFS); lower the preamp", 20.0 * peak.log10());
     }
 }
 

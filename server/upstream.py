@@ -78,22 +78,49 @@ def dff_header(dsd_rate: int, channels: int, data_bytes: int) -> bytes:
     return b"FRM8" + struct.pack(">Q", form_size) + b"DSD " + fver + prop + dsd_hdr
 
 
-class Plan:
-    """Everything needed to produce one track's DFF: sizes, neighbours, settings."""
+def wav_header(rate: int, channels: int, bits: int, data_bytes: int) -> bytes:
+    """RIFF/WAVE header for integer PCM of exactly data_bytes."""
+    block = channels * bits // 8
+    fmt = struct.pack("<HHIIHH", 1, channels, rate, rate * block, block, bits)
+    riff = 4 + (8 + len(fmt)) + (8 + data_bytes + data_bytes % 2)
+    return (b"RIFF" + struct.pack("<I", riff) + b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt
+            + b"data" + struct.pack("<I", data_bytes))
 
-    def __init__(self, track, prev, nxt, s, frames, prev_frames):
-        self.track, self.prev, self.next, self.s = track, prev, nxt, s
+
+class Plan:
+    """Everything needed to produce one track's file: sizes, neighbours, settings.
+
+    kind "dff": upsampled to DSD (with the zone's EQ, if any).
+    kind "wav": PCM at the track's own rate, 24-bit, through the zone's EQ."""
+
+    def __init__(self, track, prev, nxt, s, frames, prev_frames, eq=None, kind="dff"):
+        self.track, self.prev, self.next, self.s, self.eq, self.kind = track, prev, nxt, s, eq, kind
         self.rate = track["sample_rate"]
         self.ch = track.get("channels") or 2
-        self.dsd = dspmod.DSD_RATES[s["dsd"]]
         self.frames = frames
         self.prev_frames = prev_frames
-        self.grid = _grid(self.rate, self.dsd)
+        if kind == "dff":
+            self.dsd = dspmod.DSD_RATES[s["dsd"]]
+            self.num, self.den, self.unit = self.dsd, self.rate * 8, 1      # output frames per source frame
+            self.grid = _grid(self.rate, self.dsd)
+        else:
+            self.dsd = 0
+            self.num, self.den, self.unit = 1, 1, 3
+            self.grid = 1
+        self.frame_bytes = self.ch * self.unit
         self.ctx = _ctx_frames(self.rate, self.grid)
-        self.bpf = self.dsd // 8 / self.rate                       # DSD bytes per channel per source frame
-        self.data_bytes = int(frames * self.dsd // (self.rate * 8)) * self.ch
-        self.header = dff_header(self.dsd, self.ch, self.data_bytes)
+        self.data_bytes = self.out_frames(frames) * self.frame_bytes
+        self.header = (dff_header(self.dsd, self.ch, self.data_bytes) if kind == "dff"
+                       else wav_header(self.rate, self.ch, 24, self.data_bytes))
         self.size = len(self.header) + self.data_bytes + (self.data_bytes % 2)
+
+    def out_frames(self, src_frames: int) -> int:
+        return src_frames * self.num // self.den
+
+    def engine(self):
+        if self.kind == "dff":
+            return dspmod.Engine(self.rate, self.ch, self.s, eq=self.eq)
+        return dspmod.Engine(self.rate, self.ch, None, eq=self.eq, pcm="s24le")
 
 
 def _adjacent(a: dict | None, b: dict | None) -> bool:
@@ -107,12 +134,13 @@ def _adjacent(a: dict | None, b: dict | None) -> bool:
     return kb == (ka[0], ka[1] + 1) or (kb[0] == ka[0] + 1 and kb[1] == 1)
 
 
-async def plan(track: dict, prev: dict | None, nxt: dict | None, s: dict) -> Plan:
+async def plan(track: dict, prev: dict | None, nxt: dict | None, s: dict, eq: str | None = None,
+               kind: str = "dff") -> Plan:
     frames = await exact_frames(track["path"], track["sample_rate"])
     prev = prev if _adjacent(prev, track) else None
     nxt = nxt if _adjacent(track, nxt) else None
     prev_frames = await exact_frames(prev["path"], prev["sample_rate"]) if prev else 0
-    return Plan(track, prev, nxt, s, frames, prev_frames)
+    return Plan(track, prev, nxt, s, frames, prev_frames, eq, kind)
 
 
 async def _decode(path: str, rate: int, ch: int, start: float | None = None, duration: float | None = None):
@@ -137,16 +165,16 @@ async def _produce(p: Plan, start_byte: int = 0, end_byte: int | None = None):
         pos += len(piece)
     if pos > end_byte:
         return
-    data_off = pos - len(hdr)                       # byte offset into the interleaved DSD data
-    frame_bytes = p.ch
-    want_from = data_off // frame_bytes             # DSD byte index per channel
+    data_off = pos - len(hdr)                       # byte offset into the interleaved audio data
+    frame_bytes = p.frame_bytes
+    want_from = data_off // frame_bytes             # output frame index
     # start the engine at a source frame (rounded down to the context grid) before that point
     grid = p.grid
-    src_start = (want_from * p.rate * 8 // p.dsd) // grid * grid
-    skip_out = src_start * p.dsd // (p.rate * 8)        # per-channel DSD bytes before the engine's first byte
+    src_start = (want_from * p.den // p.num) // grid * grid
+    skip_out = p.out_frames(src_start)              # output frames before the engine's first one
     pre = p.ctx
     frame = 8 * p.ch
-    eng = dspmod.Engine(p.rate, p.ch, p.s)
+    eng = p.engine()
     await eng.start()
 
     async def writer():
@@ -222,14 +250,14 @@ async def _produce(p: Plan, start_byte: int = 0, end_byte: int | None = None):
     try:
         out = eng.proc.stdout
         # drop the engine's output for the context before the start point
-        drop = pre * p.dsd // (p.rate * 8) * p.ch
+        drop = p.out_frames(pre) * frame_bytes
         while drop > 0:
             b = await out.read(min(drop, 1 << 18))
             if not b:
                 break
             drop -= len(b)
         # then from the start point: skip to the exact requested byte, stop at the end
-        cur = skip_out * p.ch                       # data offset of the next engine byte
+        cur = skip_out * frame_bytes                # data offset of the next engine byte
         stop = min(end_byte + 1 - len(hdr), p.data_bytes)
         while cur < stop:
             b = await out.read(min(1 << 18, stop - cur))
@@ -240,7 +268,7 @@ async def _produce(p: Plan, start_byte: int = 0, end_byte: int | None = None):
                 yield b[lo:]
             cur += len(b)
         if cur < stop:                              # engine ended early: keep the promised length
-            yield b"\x69" * (stop - max(cur, data_off))
+            yield (b"\x69" if p.kind == "dff" else b"\0") * (stop - max(cur, data_off))
         if end_byte >= len(hdr) + p.data_bytes and p.data_bytes % 2:
             yield b"\0"
     finally:
@@ -256,10 +284,10 @@ def wanted(track: dict, s: dict) -> bool:
         and 0 < (track.get("sample_rate") or 0) <= MAX_SOURCE_RATE
 
 
-def size_sync(track: dict, s: dict) -> int:
-    """The DFF's exact size, for the renderer's metadata (reads only the file header)."""
+def size_sync(track: dict, s: dict, kind: str = "dff") -> int:
+    """The file's exact size, for the renderer's metadata (reads only the file header)."""
     frames = _frames_sync(track["path"], track["sample_rate"])
-    return Plan(track, None, None, s, frames, 0).size
+    return Plan(track, None, None, s, frames, 0, None, kind).size
 
 
 # ---------------- consecutive ranges ----------------

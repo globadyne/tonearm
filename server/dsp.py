@@ -131,9 +131,13 @@ class Engine:
     read exactly the number of DSD bytes that correspond to their own samples, so
     the boundary between tracks falls on the right byte."""
 
-    def __init__(self, in_rate: int, channels: int, s: dict):
+    def __init__(self, in_rate: int, channels: int, s: dict | None, eq: str | None = None, pcm: str | None = None):
+        """s: upsampling settings (DSD out); or pcm="s16le"/"s24le"/"s32le" for EQ only, PCM
+        out at the input rate. eq: the zone's EQ config file (server.eq.engine_config)."""
         self.in_rate, self.channels, self.s = in_rate, channels, s
-        self.dsd = DSD_RATES[s["dsd"]]
+        self.eq, self.pcm = eq, pcm
+        self.width = {"s16le": 2, "s24le": 3, "s32le": 4}.get(pcm or "", 1)
+        self.dsd = DSD_RATES[s["dsd"]] if not pcm else 0
         self.proc: asyncio.subprocess.Process | None = None
         self.frames_in = 0          # source frames fed so far (by the writer)
         self.bytes_out = 0          # DSD bytes per channel handed to segments
@@ -142,9 +146,14 @@ class Engine:
         self.closed = False
 
     async def start(self):
-        args = [engine_path(), "--in-rate", str(self.in_rate), "--channels", str(self.channels),
-                "--dsd", self.s["dsd"], "--filter", self.s["filter"], "--modulator", self.s["modulator"],
-                "--gain-db", str(self.s.get("gain_db", 0.0))]
+        args = [engine_path(), "--in-rate", str(self.in_rate), "--channels", str(self.channels)]
+        if self.pcm:
+            args += ["--out", "pcm", "--format", self.pcm]
+        else:
+            args += ["--dsd", self.s["dsd"], "--filter", self.s["filter"], "--modulator", self.s["modulator"],
+                     "--gain-db", str(self.s.get("gain_db", 0.0))]
+        if self.eq:
+            args += ["--eq", self.eq]
         self.proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             limit=1 << 22)
@@ -160,29 +169,32 @@ class Engine:
     def claim(self, frames: int) -> int:
         """Bytes per channel that belong to the next `frames` source frames."""
         end = self.frames_claimed + frames
-        total = end * self.dsd // (self.in_rate * 8)
+        total = end if self.pcm else end * self.dsd // (self.in_rate * 8)
         n = total - self.bytes_out
         self.frames_claimed = end
         self.bytes_out = total
         return n
 
     async def read(self, nbytes_per_ch: int, chunk_seconds: float = 0.1):
-        """Yield the next nbytes_per_ch frames of DSD (interleaved), in chunks."""
-        frame = self.channels
+        """Yield the next n output frames (DSD bytes or PCM samples per channel), interleaved, in chunks."""
+        frame = self.channels * self.width
         left = nbytes_per_ch * frame
-        step = max(frame, int(self.dsd / 8 * chunk_seconds) * frame)
+        per_s = self.in_rate if self.pcm else self.dsd / 8
+        step = max(frame, int(per_s * chunk_seconds) * frame)
         while left > 0:
             data = await self.proc.stdout.readexactly(min(step, left))
             left -= len(data)
             yield data
 
-    async def feed(self, path: str, start: float = 0.0):
+    async def feed(self, path: str, start: float = 0.0, src_rate: int | None = None):
         """Decode one track into the engine (called by the writer, in order)."""
         args = [config.FFMPEG, "-nostdin", "-v", "error"]
         if start > 0:
             args += ["-ss", f"{start:.3f}"]
-        args += ["-i", path, "-map", "0:a:0", "-ac", str(self.channels), "-ar", str(self.in_rate),
-                 "-c:a", "pcm_f64le", "-f", "f64le", "-"]
+        args += ["-i", path, "-map", "0:a:0", "-ac", str(self.channels)]
+        if src_rate and src_rate != self.in_rate:
+            args += ["-af", config.resample_filter(self.in_rate)]     # the device can't take the file's rate
+        args += ["-ar", str(self.in_rate), "-c:a", "pcm_f64le", "-f", "f64le", "-"]
         dec = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         frame = 8 * self.channels
         carry = b""

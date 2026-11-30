@@ -208,6 +208,9 @@ class UpnpZone(Zone):
         up = self._upsample_mime(track)
         if up:
             return f"/up/{track['id']}.dff", up, "upsampled"
+        eqm = self._eq_mime(track)
+        if eqm:
+            return f"/up/{track['id']}.wav", eqm, "eq"
         if mime:
             return f"/media/{track['id']}{ext}", mime, False
         return f"/transcode/{track['id']}.flac", "audio/flac", True
@@ -223,6 +226,19 @@ class UpnpZone(Zone):
             mime = MIME[".dff"][0]
         return mime
 
+    def _eq_mime(self, track: dict) -> str | None:
+        """WAV mime when this zone's EQ applies to the track (PCM files; DSD plays untouched)."""
+        from .. import dsp, upstream
+        from .. import eq as eqmod
+        if track.get("is_dsd") or not dsp.engine_path() or not eqmod.engine_config(self.id):
+            return None
+        if not 0 < (track.get("sample_rate") or 0) <= upstream.MAX_SOURCE_RATE:
+            return None
+        mime = self.r.accepts(MIME[".wav"])
+        if mime is None and not self.r.sink_protocols:
+            mime = MIME[".wav"][0]
+        return mime
+
     def _uri(self, qi: int, track: dict) -> tuple[str, str, bool]:
         path, mime, tx = self._delivery(track)
         uri = f"{self.media_base}{path}?z={urllib.parse.quote(self.id)}&q={qi}"
@@ -231,6 +247,11 @@ class UpnpZone(Zone):
             from .. import dsp
             s = dsp.settings(self.id)
             uri += f"&v={s['dsd']}.{s['filter']}.{s['modulator']}.{s.get('gain_db', 0)}"
+        if tx in ("upsampled", "eq"):
+            from .. import eq as eqmod
+            t = eqmod.tag(self.id)
+            if t:
+                uri += f"&eq={t}"
         return uri, mime, tx
 
     def _didl(self, track: dict, uri: str, mime: str) -> str:
@@ -243,18 +264,21 @@ class UpnpZone(Zone):
                 art = f"{self.media_base}/art/{track['album_id']}/{row[0]['art_v'] or 0}.jpg"
         attrs = f'protocolInfo="http-get:*:{mime}:{DLNA_FLAGS}" duration="{_hms(track.get("duration") or 0)}.000"'
         up = "/up/" in uri
+        kind = "wav" if ".wav?" in uri else "dff"
         size = track.get("size")
         if up:
             from .. import dsp, upstream
             s = dsp.settings(self.id)
             try:
-                size = upstream.size_sync(track, s)
+                size = upstream.size_sync(track, s, kind)
             except Exception:
                 size = None
         if size:
             attrs += f' size="{size}"'
-        if up:
+        if up and kind == "dff":
             attrs += f' sampleFrequency="{dsp.DSD_RATES[s["dsd"]]}" bitsPerSample="1"'
+        elif up:
+            attrs += f' sampleFrequency="{track["sample_rate"]}" bitsPerSample="24"'
         else:
             if track.get("sample_rate"):
                 attrs += f' sampleFrequency="{track["sample_rate"]}"'
@@ -287,9 +311,17 @@ class UpnpZone(Zone):
             s = dsp.settings(self.id)
             f, m = dsp.describe(s)
             src = f"{(track.get('sample_rate') or 0) / 1000:g} kHz"
-            return {"source": label, "steps": [f"Upsampled {src} → {s['dsd']} by Tonearm ({f})",
-                                               f"Modulator: {m}", "Sent as DSD (DFF)"],
+            from .. import eq as eqmod
+            es = eqmod.settings(self.id)
+            eqs = [f"EQ: {eqmod.describe(es)}"] if eqmod.active(es) else []
+            return {"source": label, "steps": eqs + [f"Upsampled {src} → {s['dsd']} by Tonearm ({f})",
+                                                     f"Modulator: {m}", "Sent as DSD (DFF)"],
                     "output": f"{self.name} · native {s['dsd']}", "quality": "upsampled"}
+        if transcoded == "eq":
+            from .. import eq as eqmod
+            return {"source": label, "steps": ["Decode to 64-bit float", f"EQ: {eqmod.describe(eqmod.settings(self.id))}",
+                                               "TPDF dither to 24 bit", "Sent as WAV at the file's own rate"],
+                    "output": f"{self.name} · PCM 24/{(track.get('sample_rate') or 0) / 1000:g}", "quality": "eq"}
         if not transcoded:
             return {"source": label, "steps": ["Original file streamed untouched"],
                     "output": f"{self.name} decodes natively", "quality": "bit-perfect"}

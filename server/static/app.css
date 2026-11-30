@@ -703,3 +703,40 @@ details.drawer { border-top-color: color-mix(in srgb, var(--line) 70%, transpare
 @keyframes prog-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 @media (prefers-reduced-motion: reduce) { .prog-fill { transition: none; } .prog-fill.indet { animation: none; } }
 #home-status .progs { width: min(560px, 100%); }
+
+/* EQ and room correction editor */
+.eq-graph { margin: 10px 0 6px; background: var(--surface-2); border-radius: 10px; padding: 8px 8px 4px; }
+.eq-svg { width: 100%; height: auto; display: block; }
+.eq-grid { stroke: var(--line); stroke-width: 1; }
+.eq-zero { stroke: var(--muted); stroke-width: 1; }
+.eq-ax { fill: var(--faint); font-size: 10px; font-variant-numeric: tabular-nums; }
+.eq-line { fill: none; stroke-width: 2.2; stroke-linejoin: round; }
+.eq-c0 { stroke: var(--amber); background: var(--amber); }
+.eq-c1 { stroke: var(--rose); background: var(--rose); }
+.eq-c2, .eq-c3 { stroke: var(--muted); background: var(--muted); }
+.eq-legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); padding: 2px 4px 4px; }
+.eq-legend i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+.eq-bands-wrap { overflow-x: auto; margin: 6px 0; }
+.eq-bands { border-collapse: collapse; width: 100%; min-width: 520px; font-size: 13px; }
+.eq-bands th { text-align: left; font-weight: 500; color: var(--faint); padding: 4px 6px; }
+.eq-bands td { padding: 3px 4px; }
+.eq-bands input[type=number] { width: 78px; font-variant-numeric: tabular-nums; }
+.eq-bands select, .eq-bands input[type=number] { background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+.eq-bands input:disabled { opacity: .4; }
+.eq-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; margin: 6px 0 10px; }
+.eq-import > summary { list-style: none; cursor: pointer; }
+.eq-import > summary::-webkit-details-marker { display: none; }
+.eq-import[open] { flex-basis: 100%; display: grid; gap: 8px; }
+.eq-import textarea { width: 100%; font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace; background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+.eq-h { margin: 14px 0 4px; font-size: 14px; }
+.file-btn { display: inline-block; cursor: pointer; }
+.eq-apply { display: flex; gap: 10px; align-items: center; margin: 12px 0 6px; position: sticky; bottom: 8px; }
+.icon-btn { background: none; border: 0; color: var(--faint); cursor: pointer; padding: 4px 8px; border-radius: 6px; }
+.icon-btn:hover { color: var(--rose); background: var(--surface-2); }
+.eq-form { min-width: 0; }
+.eq-form > * { min-width: 0; max-width: 100%; }
+.eq-bands-wrap { max-width: 100%; }
+@media (max-width: 560px) { .eq-form .two { grid-template-columns: 1fr; } }
+/* settings panels inside a zone row: normal wrapping (the row's one-line rule is for its title) */
+.list li .grow .dsp-panel, .list li .grow .dsp-panel div { white-space: normal; overflow: visible; text-overflow: clip; }
+.list li .grow .dsp-panel .eq-bands-wrap { overflow-x: auto; }

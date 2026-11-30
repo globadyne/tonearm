@@ -16,10 +16,15 @@ const S = {
 
 async function api(path, opts = {}) {
   const res = await fetch(path, {
-    ...opts, headers: { "Content-Type": "application/json" },
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    ...opts, headers: { "Content-Type": opts.raw ? "text/plain" : "application/json" },
+    body: opts.body === undefined ? undefined : opts.raw ? opts.body : JSON.stringify(opts.body),
   });
-  if (!res.ok) throw new Error((await res.text()) || res.statusText);
+  if (!res.ok) {
+    const t = await res.text();
+    let msg = t;
+    try { msg = JSON.parse(t).detail || t; } catch {}
+    throw new Error(msg || res.statusText);
+  }
   return res.json();
 }
 
@@ -1299,6 +1304,135 @@ async function renderDsp(el, z) {
   };
 }
 
+/* EQ and room correction for a zone: parametric bands, a convolution filter, preamp */
+const EQ_TYPES = { peak: "Peak", lowshelf: "Low shelf", highshelf: "High shelf", lowpass: "Low pass", highpass: "High pass", notch: "Notch" };
+function eqGraph(resp, preamp) {
+  const W = 640, H = 200, padL = 34, padB = 20;
+  const f = resp.freq, lo = Math.log10(20), hi = Math.log10(20000);
+  const x = (fr) => padL + (Math.log10(fr) - lo) / (hi - lo) * (W - padL - 6);
+  const curves = resp.db.map((c) => c.map((v) => (v == null ? null : v + (preamp || 0))));
+  const vals = curves.flat().filter((v) => v != null);
+  const top = Math.max(6, Math.ceil((Math.max(...vals, 0) + 1) / 6) * 6), bot = Math.min(-12, Math.floor((Math.min(...vals, 0) - 1) / 6) * 6);
+  const y = (db) => 6 + (top - db) / (top - bot) * (H - padB - 6);
+  const grid = [];
+  for (let d = bot; d <= top; d += 6) grid.push(`<line x1="${padL}" x2="${W - 6}" y1="${y(d)}" y2="${y(d)}" class="${d === 0 ? "eq-zero" : "eq-grid"}"/><text x="${padL - 4}" y="${y(d) + 4}" class="eq-ax" text-anchor="end">${d > 0 ? "+" : ""}${d}</text>`);
+  for (const fr of [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]) grid.push(`<line x1="${x(fr)}" x2="${x(fr)}" y1="6" y2="${H - padB}" class="eq-grid"/><text x="${x(fr)}" y="${H - 5}" class="eq-ax" text-anchor="middle">${fr >= 1000 ? fr / 1000 + "k" : fr}</text>`);
+  const path = (c) => { let d = "", pen = false; c.forEach((v, i) => { if (f[i] < 20 || f[i] > 20000 || v == null) { pen = false; return; } d += `${pen ? "L" : "M"}${x(f[i]).toFixed(1)},${y(Math.max(bot, Math.min(top, v))).toFixed(1)}`; pen = true; }); return d; };
+  const names = curves.length === 2 ? ["Left", "Right"] : curves.map((_, i) => `Channel ${i + 1}`);
+  const same = curves.length > 1 && curves.every((c) => c.every((v, i) => Math.abs((v ?? 0) - (curves[0][i] ?? 0)) < 0.01));
+  const lines = (same ? [curves[0]] : curves).map((c, i) => `<path d="${path(c)}" class="eq-line eq-c${i}"/>`).join("");
+  const legend = same ? "" : `<div class="eq-legend">${names.map((n, i) => `<span><i class="eq-c${i}"></i>${esc(n)}</span>`).join("")}</div>`;
+  return `<svg viewBox="0 0 ${W} ${H}" class="eq-svg" role="img" aria-label="Frequency response, including preamp">${grid.join("")}${lines}</svg>${legend}`;
+}
+
+async function renderEq(el, z) {
+  if (!z) return;
+  let v = await api(`/api/zones/${encodeURIComponent(z.id)}/eq`).catch(() => null);
+  if (!v || !v.supported) { el.innerHTML = ""; return; }
+  if (!v.available) { el.innerHTML = `<p class="faint small" style="margin-top:8px">EQ: the engine (tonearm-dsp) isn't installed on the server.</p>`; return; }
+  let st = structuredClone(v.settings);
+  let dirty = false;
+  const id = encodeURIComponent(z.id);
+  const sum = () => (v.active ? `On: ${[st.bands.filter((b) => b.on).length ? `${st.bands.filter((b) => b.on).length} bands` : "", st.convolution ? "room correction" : "", v.effective_preamp ? `${v.effective_preamp > 0 ? "+" : ""}${v.effective_preamp} dB` : ""].filter(Boolean).join(", ")}` : "Off");
+  const filt = v.filters.find((x) => x.name === st.convolution);
+  const bandRow = (b, i) => `<tr data-i="${i}">
+      <td><input type="checkbox" data-k="on" ${b.on ? "checked" : ""} aria-label="Band ${i + 1} on"></td>
+      <td><select data-k="type" aria-label="Type">${Object.entries(EQ_TYPES).map(([k, n]) => `<option value="${k}" ${k === b.type ? "selected" : ""}>${n}</option>`).join("")}</select></td>
+      <td><input data-k="freq" type="number" min="5" max="40000" step="1" value="${b.freq}" aria-label="Frequency, Hz"></td>
+      <td><input data-k="gain" type="number" min="-30" max="20" step="0.1" value="${b.gain}" aria-label="Gain, dB" ${["lowpass", "highpass", "notch"].includes(b.type) ? "disabled" : ""}></td>
+      <td><input data-k="q" type="number" min="0.05" max="40" step="0.01" value="${b.q}" aria-label="Q"></td>
+      <td><select data-k="channel" aria-label="Channel"><option value="">Both</option><option value="0" ${b.channel === 0 ? "selected" : ""}>Left</option><option value="1" ${b.channel === 1 ? "selected" : ""}>Right</option></select></td>
+      <td><button type="button" class="icon-btn" data-del title="Remove band" aria-label="Remove band ${i + 1}">✕</button></td></tr>`;
+  const draw = () => {
+    el.innerHTML = `<details class="drawer dsp eq" ${st.enabled || el.dataset.open ? "open" : ""}>
+    <summary><span class="d-title">EQ and room correction</span><span class="d-sum">${esc(sum())}</span></summary>
+    <form class="dsp-form eq-form" onsubmit="return false">
+      <label class="check"><input type="checkbox" name="enabled" ${st.enabled ? "checked" : ""}> Use EQ on ${esc(z.name)}</label>
+      <div class="eq-graph">${eqGraph(v.response, v.effective_preamp)}</div>
+      <div class="two">
+        <label class="field">Preamp (dB)<input name="preamp" type="number" step="0.1" min="-30" max="12" value="${st.preamp}"></label>
+        <label class="check" style="align-self:end"><input type="checkbox" name="auto_headroom" ${st.auto_headroom ? "checked" : ""}> Automatic headroom</label>
+      </div>
+      <p class="faint small">${st.auto_headroom && v.response.max_boost > 0 ? `The EQ boosts up to ${v.response.max_boost} dB, so the level is lowered by that much to avoid clipping. Total preamp: ${v.effective_preamp} dB.` : `Total preamp: ${v.effective_preamp} dB.`}</p>
+      <div class="eq-bands-wrap"><table class="eq-bands"><thead><tr><th></th><th>Type</th><th>Hz</th><th>dB</th><th>Q</th><th>Channel</th><th></th></tr></thead>
+        <tbody>${st.bands.map(bandRow).join("") || `<tr><td colspan="7" class="faint small">No bands yet.</td></tr>`}</tbody></table></div>
+      <div class="eq-actions">
+        <button type="button" class="btn" data-add>Add band</button>
+        <details class="eq-import"><summary class="btn">Import from REW or AutoEQ</summary>
+          <textarea rows="5" placeholder="Preamp: -6.2 dB&#10;Filter 1: ON PK Fc 105 Hz Gain -3.5 dB Q 1.41" aria-label="EQ text to import"></textarea>
+          <button type="button" class="btn" data-import>Import (replaces the bands)</button></details>
+      </div>
+      <h4 class="eq-h">Room correction filter</h4>
+      <label class="field">Filter<select name="convolution"><option value="">None</option>${v.filters.map((x) => `<option value="${esc(x.name)}" ${x.name === st.convolution ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>
+      ${filt ? `<p class="faint small">${filt.taps.toLocaleString()} taps at ${filt.rate / 1000} kHz (${filt.seconds} s), ${filt.channels === 1 ? "one channel, used for both" : `${filt.channels} channels`}; its ${filt.delay_ms} ms delay is compensated. Converted to each track's sample rate.</p>` : ""}
+      <label class="btn file-btn">Upload a filter (WAV)<input type="file" accept=".wav,audio/wav" hidden data-upload></label>
+      <p class="faint small">An impulse response from REW, Acourate, DRC-FIR or similar: mono for both channels, or one channel per speaker.</p>
+      <div class="eq-apply"><button type="button" class="btn primary" data-apply ${dirty ? "" : "disabled"}>Apply</button>
+        ${dirty ? `<span class="faint small">Not applied yet. Playback restarts from the same spot.</span>` : ""}</div>
+      <p class="faint small">EQ runs in 64-bit float, before upsampling, or is dithered to the DAC's format. DSD files play untouched unless they're upsampled. While EQ is on, playback is no longer bit-perfect: the signal path shows it.</p>
+    </form></details>`;
+    bind();
+  };
+  let pv = null;
+  const preview = () => {
+    dirty = true;
+    clearTimeout(pv);
+    pv = setTimeout(async () => {
+      try { const r = await api("/api/eq/response", { method: "POST", body: st }); v.response = r.response; v.effective_preamp = r.effective_preamp; } catch {}
+      const open = el.querySelector("details.eq")?.open; el.dataset.open = open ? "1" : ""; const focus = document.activeElement?.closest?.("[data-i]") ? [document.activeElement.closest("[data-i]").dataset.i, document.activeElement.dataset.k] : null;
+      draw();
+      if (focus) el.querySelector(`[data-i="${focus[0]}"] [data-k="${focus[1]}"]`)?.focus();
+    }, 250);
+  };
+  const bind = () => {
+    const form = el.querySelector("form");
+    el.querySelector("details.eq").ontoggle = (e) => { el.dataset.open = e.target.open ? "1" : ""; };
+    form.enabled.onchange = () => { st.enabled = form.enabled.checked; preview(); };
+    form.auto_headroom.onchange = () => { st.auto_headroom = form.auto_headroom.checked; preview(); };
+    form.preamp.oninput = () => { st.preamp = +form.preamp.value || 0; preview(); };
+    form.convolution.onchange = () => { st.convolution = form.convolution.value || null; preview(); };
+    form.querySelectorAll("[data-i]").forEach((row) => {
+      const b = st.bands[+row.dataset.i];
+      row.querySelectorAll("[data-k]").forEach((inp) => {
+        inp.oninput = inp.onchange = () => {
+          const k = inp.dataset.k;
+          b[k] = k === "on" ? inp.checked : k === "type" ? inp.value : k === "channel" ? (inp.value === "" ? null : +inp.value) : +inp.value;
+          if (k === "type") { el.dataset.open = "1"; }
+          preview();
+        };
+      });
+      row.querySelector("[data-del]").onclick = () => { st.bands.splice(+row.dataset.i, 1); el.dataset.open = "1"; preview(); };
+    });
+    form.querySelector("[data-add]").onclick = () => { st.bands.push({ type: "peak", freq: 1000, gain: 0, q: 1, on: true, channel: null }); el.dataset.open = "1"; preview(); };
+    form.querySelector("[data-import]").onclick = async () => {
+      try {
+        const r = await api("/api/eq/import", { method: "POST", body: form.querySelector(".eq-import textarea").value, raw: true });
+        st.bands = r.bands.map((b) => ({ ...b, channel: null })); st.preamp = r.preamp;
+        toast(`Imported ${r.bands.length} bands${r.skipped ? ` (${r.skipped} unsupported skipped)` : ""}`);
+        el.dataset.open = "1"; preview();
+      } catch (e) { toast(e.message); }
+    };
+    form.querySelector("[data-upload]").onchange = async (e) => {
+      const file = e.target.files[0]; if (!file) return;
+      toast(`Uploading ${file.name}…`);
+      try {
+        const r = await fetch(`/api/eq/filters?name=${encodeURIComponent(file.name)}`, { method: "PUT", body: file });
+        const j = await r.json(); if (!r.ok) throw new Error(j.detail || "Upload failed");
+        v.filters = [...v.filters.filter((x) => x.name !== j.name), j]; st.convolution = j.name;
+        toast(`Filter added: ${j.taps.toLocaleString()} taps at ${j.rate / 1000} kHz`); el.dataset.open = "1"; preview();
+      } catch (err) { toast(err.message); }
+    };
+    form.querySelector("[data-apply]").onclick = async () => {
+      try {
+        v = await api(`/api/zones/${id}/eq`, { method: "PUT", body: st });
+        st = structuredClone(v.settings); dirty = false; el.dataset.open = "1";
+        toast(v.active ? `EQ on ${z.name} applied` : `EQ off on ${z.name}`); draw();
+      } catch (e) { toast(e.message); }
+    };
+  };
+  draw();
+}
+
 /* Library scan and analysis progress: bars with percentage, counts and time left */
 function fmtEta(s) {
   if (s == null) return "";
@@ -1402,6 +1536,7 @@ async function renderSettings() {
         ${z.kind === "agent" && z.details?.devices?.length ? `<label class="field" style="margin-top:6px">Output device
           <select data-agent-dev="${esc(z.id)}">${z.details.devices.map((d) => `<option value="${esc(d.id)}" ${d.id === z.details.device ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select></label>` : ""}
         ${z.kind === "agent" || (z.kind === "upnp" && z.native_dsd) ? `<div class="dsp-panel" data-dsp-zone="${esc(z.id)}"></div>` : ""}
+        ${z.kind === "agent" || z.kind === "upnp" ? `<div class="dsp-panel" data-eq-zone="${esc(z.id)}"></div>` : ""}
         ${z.vol ? `<div class="dsp-panel" data-vol-zone="${esc(z.id)}"></div>` : ""}</span></li>`).join("")}</ul>` : ""}
     <p class="muted" style="margin-top:10px">DLNA renderers and Apple TVs are found automatically. If one doesn't appear, add its description URL to TONEARM_RENDERERS on the server. Windows PCs join when Tonearm Agent runs on them.</p>`;
   view.querySelectorAll("[data-theme-id]").forEach((b) => b.onclick = () => {
@@ -1417,6 +1552,7 @@ async function renderSettings() {
     try { await saveFolders(keep); toast("Folder removed from the library"); renderSettings(); } catch (e) { toast(e.message); }
   });
   view.querySelectorAll("[data-dsp-zone]").forEach((el) => renderDsp(el, S.zones[el.dataset.dspZone]));
+  view.querySelectorAll("[data-eq-zone]").forEach((el) => renderEq(el, S.zones[el.dataset.eqZone]));
   view.querySelectorAll("[data-vol-zone]").forEach((el) => renderVolumePanel(el, S.zones[el.dataset.volZone]));
   view.querySelectorAll("[data-agent-dev]").forEach((sel) => sel.onchange = async () => {
     await api(`/api/zones/${encodeURIComponent(sel.dataset.agentDev)}/control`, { method: "POST", body: { action: "device", value: sel.value } });

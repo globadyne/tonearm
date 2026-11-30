@@ -272,7 +272,8 @@ class Program:
 
     def __init__(self, get_track: Callable[[int], dict | None], mode: str,
                  index: int = 0, start: float = 0.0, rates: set | None = None,
-                 dsd_rates: set | None = None, upsample: dict | None = None):
+                 dsd_rates: set | None = None, upsample: dict | None = None, eq: str | None = None,
+                 eq_label: str = ""):
         self.get_track = get_track
         self.mode = mode
         self.index = index
@@ -281,19 +282,47 @@ class Program:
         self.rates = rates
         self.dsd_rates = dsd_rates
         self.upsample = upsample
+        self.eq = eq                  # the zone's EQ config for the engine, or None
+        self.eq_label = eq_label
         self.engine: dspmod.Engine | None = None
 
-    def _up_key(self, track):
-        """Tracks with the same key can share one engine (same source rate and channels)."""
-        if track is None or plan_upsample(track, self.upsample, self.dsd_rates) is None:
+    def _route(self, track):
+        """How a track goes through the engine: (key, fmt, signal path), or None when it
+        doesn't (bit-perfect, native DSD, DoP). Tracks with the same key share one
+        engine, so their joins stay gapless."""
+        if track is None:
             return None
-        return (track.get("sample_rate"), track.get("channels") or 2)
+        ch = track.get("channels") or 2
+        up = plan_upsample(track, self.upsample, self.dsd_rates)
+        if up:
+            fmt, sp = up
+            if self.eq:
+                sp.steps.insert(1, f"EQ: {self.eq_label}")
+            return ("dsd", track.get("sample_rate"), ch), fmt, sp
+        if not self.eq or self.mode != "native" or not dspmod.engine_path():
+            return None
+        fmt, sp = plan(track, self.mode, self.rates, self.dsd_rates)
+        if fmt.kind != "pcm":
+            return None
+        sp.steps = [s for s in sp.steps if "bit-perfect" not in s.lower()]
+        sp.steps.append(f"EQ in 64-bit float: {self.eq_label}")
+        if fmt.sample_fmt == "s16le":
+            sp.steps.append("TPDF dither to 16 bit")
+        sp.quality = "eq"
+        return ("pcm", fmt.rate, ch, fmt.sample_fmt), fmt, sp
+
+    def _up_key(self, track):
+        r = self._route(track)
+        return r[0] if r else None
 
     async def _start_engine(self, i: int, start: float, track: dict):
         if self.engine:
             await self.engine.close()
         key = self._up_key(track)
-        eng = dspmod.Engine(key[0], key[1], self.upsample)
+        if key[0] == "dsd":
+            eng = dspmod.Engine(key[1], key[2], self.upsample, eq=self.eq)
+        else:
+            eng = dspmod.Engine(key[1], key[2], None, eq=self.eq, pcm=key[3])
         await eng.start()
         eng.tracks = {}
 
@@ -308,7 +337,7 @@ class Program:
                     eng.tracks[j] = rec
                     before = eng.frames_in
 
-                    feed = asyncio.create_task(eng.feed(t["path"], st))
+                    feed = asyncio.create_task(eng.feed(t["path"], st, t.get("sample_rate")))
                     try:
                         while not feed.done():
                             await asyncio.sleep(0.05)
@@ -372,9 +401,9 @@ class Program:
             track = self.get_track(i)
             if track is None:
                 return
-            up = plan_upsample(track, self.upsample, self.dsd_rates)
+            up = self._route(track)
             if up:
-                fmt, sp = up
+                _, fmt, sp = up
                 if not (self.engine and i in getattr(self.engine, "tracks", {})):
                     await self._start_engine(i, start, track)
                 yield Segment(i, track, fmt, sp, start, self._engine_chunks(self.engine, i))
