@@ -59,8 +59,14 @@ def save_config(cfg: dict):
 
 
 # ---------------------------------------------------------------- output backends
+PROBE_RATES = (44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000)
+
+
 class Output:
     """Opens a device for one exact format; pulls audio from a Player."""
+
+    def supported_rates(self) -> list[int] | None:
+        return None
 
     def open(self, fmt: dict, pull):
         raise NotImplementedError
@@ -177,6 +183,25 @@ class SoundDeviceOutput(Output):
             return self.sd.WasapiSettings(exclusive=True)
         return None   # ASIO is exclusive by design; PortAudio pads 16/24-bit into the driver's 32-bit format losslessly
 
+    def supported_rates(self) -> list[int] | None:
+        """Ask the driver which sample rates it accepts for 2-channel 32-bit output
+        (exclusive mode for WASAPI). Tonearm converts only when a file needs a rate
+        that isn't listed."""
+        def work():
+            ok = []
+            for r in PROBE_RATES:
+                try:
+                    self.sd.check_output_settings(device=int(self.device), channels=2, dtype="int32",
+                                                  samplerate=r, extra_settings=self._extra())
+                    ok.append(r)
+                except Exception:
+                    pass
+            return ok or None
+        try:
+            return audio().call(work)
+        except Exception:
+            return None
+
     def open(self, fmt: dict, pull):
         return audio().call(lambda: self._open(fmt, pull))
 
@@ -232,6 +257,10 @@ class NullOutput(Output):
     @staticmethod
     def list_devices():
         return [{"id": "null", "name": "Null output (test)", "api": "null", "channels": 8}]
+
+    def supported_rates(self):
+        test = os.environ.get("TONEARM_TEST_RATES")   # e.g. "44100,96000,352800" to simulate a DAC
+        return [int(x) for x in test.split(",")] if test else None
 
     def open(self, fmt, pull):
         self.close()
@@ -566,6 +595,8 @@ async def run(args):
                 log.info("connected to %s as '%s'", server, name)
                 await ws.send(json.dumps({"type": "hello", "agent_id": agent_id, "name": name,
                                           "version": VERSION, "devices": devices, "device": device}))
+                await ws.send(json.dumps({"type": "caps", "device": device,
+                                          "rates": await asyncio.to_thread(player.output.supported_rates)}))
                 cur = {"session": 0, "seg": None, "fmt": None}
 
                 async def reporter():
@@ -601,6 +632,8 @@ async def run(args):
                             player.close_device()
                             player.output = NullOutput() if args.null else SoundDeviceOutput(device)
                             await ws.send(json.dumps({"type": "devices", "devices": devices, "device": device}))
+                            await ws.send(json.dumps({"type": "caps", "device": device,
+                                                      "rates": await asyncio.to_thread(player.output.supported_rates)}))
                 finally:
                     rep.cancel()
         except Exception as e:

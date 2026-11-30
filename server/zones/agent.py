@@ -49,6 +49,8 @@ class AgentZone(Zone):
         self._progress = asyncio.Event()
         self.volume = -1   # bit-perfect: volume belongs to the DAC/amplifier
         self.devices: list[dict] = []
+        self.rates: set | None = None      # sample rates the chosen device accepts (from the player)
+        self._retried: set = set()
         self.device: str | None = None
 
     async def _send_json(self, obj):
@@ -80,8 +82,8 @@ class AgentZone(Zone):
         self.error = None
         self.set_position(position, playing=False)
         await self._send_json({"type": "flush", "session": self.session})
-        self._feeder = asyncio.create_task(self._feed(Program(self.track_at, "native", index, position),
-                                                      self.session))
+        self._feeder = asyncio.create_task(self._feed(Program(self.track_at, "native", index, position,
+                                                              rates=self.rates), self.session))
         asyncio.create_task(self._watchdog(self.session))
         self.notify()
 
@@ -99,7 +101,7 @@ class AgentZone(Zone):
             async for seg in program.segments():
                 seg_no += 1
                 self._segs[seg_no] = {"qi": seg.index, "start": seg.start, "rate": seg.fmt.rate,
-                                      "sp": seg.path.to_dict()}
+                                      "kind": seg.fmt.kind, "sp": seg.path.to_dict()}
                 await self._send_json({"type": "format", "session": session, "seg": seg_no,
                                        "fmt": seg.fmt.to_dict(), "track_id": seg.track["id"]})
                 bps = seg.fmt.rate * seg.fmt.frame_bytes
@@ -143,6 +145,16 @@ class AgentZone(Zone):
             if state == "ended":
                 self.state = "stopped"
                 self.set_position(0, playing=False)
+            if state == "format_error" and seg and not self.error and \
+                    "Failed to load ASIO driver" not in (msg.get("message") or "") and \
+                    (seg["qi"], seg["rate"]) not in self._retried:
+                # The device refused this rate although it said it could take it (or never said):
+                # drop the rate and replay this track from where it was, converted to one it accepts.
+                from ..stream import STANDARD_RATES
+                self._retried.add((seg["qi"], seg["rate"]))
+                self.rates = set(self.rates or STANDARD_RATES) - {seg["rate"]}
+                asyncio.create_task(self.start(seg["qi"], seg["start"]))
+                return
             if state == "format_error" and not self.error:
                 fmt = seg["sp"]["output"] if seg else "this format"
                 detail = msg.get("message") or ""
@@ -157,6 +169,12 @@ class AgentZone(Zone):
                 asyncio.create_task(self._cancel_feeder())
                 self.state = "stopped"
             if (self.index, self.state) != prev or state in ("ended", "format_error"):
+                self.notify()
+        elif t == "caps":
+            if msg.get("device") == self.device or self.device is None:
+                self.rates = set(msg.get("rates") or []) or None
+                self._retried.clear()
+                self.details["rates"] = sorted(self.rates) if self.rates else None
                 self.notify()
         elif t == "devices":
             self.devices = msg.get("devices") or []
@@ -197,6 +215,7 @@ class AgentZone(Zone):
         self.notify()
 
     async def select_device(self, device: str):
+        self.rates, self.error = None, None      # new device: wait for its own capabilities
         await self._send_json({"type": "select_device", "device": device})
         if self.state in ("playing", "paused"):
             await self.start(self.index, self.current_position())

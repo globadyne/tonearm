@@ -63,8 +63,25 @@ def _rate_s(r: int) -> str:
     return f"{r / 1000:g} kHz"
 
 
-def plan(track: dict, mode: str) -> tuple[Format, SignalPath]:
-    """Decide output format and describe the signal path for one track."""
+STANDARD_RATES = (44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000)
+
+
+def best_rate(rates, limit: int, family: int = 44100) -> int | None:
+    """Highest supported rate not above limit, preferring the source's rate family
+    (44.1k multiples for 44.1k/DSD material) so any conversion is an integer ratio."""
+    fam = [r for r in rates if r % family == 0 and r <= limit]
+    if fam:
+        return max(fam)
+    other = [r for r in rates if r <= limit]
+    return max(other) if other else (min(rates) if rates else None)
+
+
+def plan(track: dict, mode: str, rates: set | None = None) -> tuple[Format, SignalPath]:
+    """Decide output format and describe the signal path for one track.
+
+    rates: sample rates the endpoint device accepts (None = assume anything).
+    When the untouched format isn't accepted, convert to the best one that is
+    and say so in the signal path, rather than failing."""
     label = track.get("format") or ""
     ch = track.get("channels") or 2
     sp = SignalPath(source=f"{label} · {Path(track['path']).suffix[1:].upper()}")
@@ -89,16 +106,34 @@ def plan(track: dict, mode: str) -> tuple[Format, SignalPath]:
     if track["is_dsd"]:
         if track.get("codec") == "DST":
             rate = 176400 if track["sample_rate"] <= 2822400 else 352800
+            if rates and rate not in rates:
+                rate = best_rate(rates, rate)
             sp.steps.append("DST decompression → PCM (no raw DSD available)")
             sp.output = f"PCM 24/{rate / 1000:g}"
             sp.quality = "converted"
             return Format("pcm", rate, ch, "s32le", 24), sp
-        fmt = Format("dop", track["sample_rate"] // 16, ch, "s32le", 24)
+        dop_rate = track["sample_rate"] // 16
+        mult = round(track["sample_rate"] / 44100)
+        if rates and dop_rate not in rates:
+            target = best_rate(rates, track["sample_rate"] // 8)
+            sp.steps.append(f"DSD{mult} → PCM {target / 1000:g} kHz ({config.resampler_name()}): "
+                            f"the device doesn't accept DoP at {dop_rate / 1000:g} kHz")
+            sp.output = f"PCM 24/{target / 1000:g}"
+            sp.quality = "converted"
+            return Format("pcm", target, ch, "s32le", 24), sp
+        fmt = Format("dop", dop_rate, ch, "s32le", 24)
         sp.steps.append("DoP packing (DSD bits untouched)")
-        sp.output = f"DoP · native DSD{round(track['sample_rate'] / 44100)}"
+        sp.output = f"DoP · native DSD{mult}"
         return fmt, sp
     bits = track.get("bit_depth") or 16
     rate = track.get("sample_rate") or 44100
+    if rates and rate not in rates:
+        target = best_rate(rates, rate, 44100 if rate % 44100 == 0 else 48000)
+        sp.steps.append(f"Resample {_rate_s(rate)} → {_rate_s(target)} ({config.resampler_name()}): "
+                        f"the device doesn't accept {_rate_s(rate)}")
+        sp.output = f"PCM 24/{target / 1000:g}"
+        sp.quality = "converted"
+        return Format("pcm", target, ch, "s32le", 24), sp
     if bits <= 16:
         fmt = Format("pcm", rate, ch, "s16le", 16)
     else:
@@ -110,7 +145,7 @@ def plan(track: dict, mode: str) -> tuple[Format, SignalPath]:
     return fmt, sp
 
 
-async def _ffmpeg_pcm(path: str, fmt: Format, start: float, mode: str) -> AsyncIterator[bytes]:
+async def _ffmpeg_pcm(path: str, fmt: Format, start: float, mode: str, convert: bool = False) -> AsyncIterator[bytes]:
     args = [config.FFMPEG, "-nostdin", "-v", "error"]
     if start > 0:
         args += ["-ss", f"{start:.3f}"]
@@ -119,6 +154,8 @@ async def _ffmpeg_pcm(path: str, fmt: Format, start: float, mode: str) -> AsyncI
     if mode == "airplay":
         afilter.append(config.resample_filter(44100, dither=True))
         args += ["-ac", "2"]
+    elif convert:
+        afilter.append(config.resample_filter(fmt.rate))
     args += ["-af", ",".join(afilter)] if afilter else []
     codec = "pcm_s16le" if fmt.sample_fmt == "s16le" else "pcm_s32le"
     args += ["-ar", str(fmt.rate), "-c:a", codec, "-f", fmt.sample_fmt, "-"]
@@ -183,12 +220,13 @@ class Program:
     """
 
     def __init__(self, get_track: Callable[[int], dict | None], mode: str,
-                 index: int = 0, start: float = 0.0):
+                 index: int = 0, start: float = 0.0, rates: set | None = None):
         self.get_track = get_track
         self.mode = mode
         self.index = index
         self.start = start
         self.encoder = dsd.DopEncoder()   # shared: DoP marker phase continues across tracks
+        self.rates = rates
 
     async def segments(self) -> AsyncIterator[Segment]:
         i, start = self.index, self.start
@@ -196,10 +234,11 @@ class Program:
             track = self.get_track(i)
             if track is None:
                 return
-            fmt, sp = plan(track, self.mode)
+            fmt, sp = plan(track, self.mode, self.rates)
             if fmt.kind == "dop":
                 chunks = _dop(track["path"], fmt, start, self.encoder)
             else:
-                chunks = _ffmpeg_pcm(track["path"], fmt, start, self.mode)
+                chunks = _ffmpeg_pcm(track["path"], fmt, start, self.mode,
+                                     convert=self.mode == "native" and sp.quality == "converted")
             yield Segment(i, track, fmt, sp, start, chunks)
             i, start = i + 1, 0.0
