@@ -50,6 +50,40 @@ A paid Apple Developer account ($99/yr) removes that limit and allows TestFlight
 Command-line alternative to steps 1–4, once signing is set up:
 `npx expo run:ios --device --configuration Release`
 
+## iPhone simulator (no phone needed)
+
+```sh
+cd mobile && npm ci
+npx expo run:ios          # builds and opens it in the iOS Simulator; no signing
+```
+In the simulator, type your server's address on the first screen (Bonjour
+discovery works too when the Mac is on the same network). Sound from "this
+phone" plays through the Mac.
+
+## TestFlight
+
+Needs the Apple Developer Program ($99/yr) on your Apple ID.
+
+**With Expo's build service** (does the certificates and upload for you):
+```sh
+cd mobile && npm ci
+npx eas-cli@latest login          # free Expo account
+npx eas-cli@latest build -p ios --profile production --auto-submit
+```
+It asks for your Apple ID, creates the app in App Store Connect, builds in
+the cloud and uploads to TestFlight. Build numbers go up by themselves.
+
+**With Xcode:** create the app in App Store Connect (bundle ID
+`com.globadyne.tonearm`), then `npx expo prebuild -p ios`, open
+`ios/Tonearm.xcworkspace`, pick your Team, choose "Any iOS Device (arm64)",
+Product → Archive → Distribute App → App Store Connect → Upload. Raise
+`ios.buildNumber` in app.json for each new upload.
+
+Then in App Store Connect → TestFlight: add yourself under Internal Testing
+and install from the TestFlight app on the iPhone (no cable). Internal
+testers get builds as soon as Apple finishes processing (usually 10–30 min);
+external testers need a short Beta App Review first.
+
 ## Developing
 
 ```sh
