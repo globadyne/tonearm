@@ -689,8 +689,12 @@ async def zone_dsp_set(zone_id: str, request: Request):
     from . import dsp
     z = _zone(zone_id)
     s = dsp.save(zone_id, await request.json())
-    if z.state in ("playing", "buffering") and z.track_at(z.index):
-        await z.start(z.index, z.current_position())
+    try:
+        if z.state in ("playing", "buffering") and z.track_at(z.index):
+            await z.start(z.index, z.current_position())
+    except Exception:
+        # the setting is saved either way; it applies from the next track you play
+        log.exception("couldn't restart %s with new upsampling settings", z.name)
     return s
 
 
