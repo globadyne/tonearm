@@ -15,10 +15,11 @@ services:
     # doesn't cross Docker's bridge network.
     network_mode: host
 
-    # Unraid's usual nobody:users, so files in appdata belong to the share user
-    user: "99:100"
-
     environment:
+      # Runs as Unraid's usual nobody:users; appdata ownership is fixed on start.
+      # (Don't add a 'user:' line: the image needs to start as root to do that.)
+      PUID: "99"
+      PGID: "100"
       TZ: America/Halifax
       TONEARM_PORT: "8686"
       # Several music folders: separate the paths inside the container with ":"

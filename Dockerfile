@@ -31,6 +31,8 @@ ENV TONEARM_DOCKER=1 \
     TONEARM_DATA=/data \
     TONEARM_PORT=8686 \
     HOME=/data \
+    PUID=99 \
+    PGID=100 \
     PYTHONUNBUFFERED=1
 VOLUME ["/data"]
 EXPOSE 8686/tcp 8687/udp
@@ -38,4 +40,7 @@ EXPOSE 8686/tcp 8687/udp
 HEALTHCHECK --interval=60s --timeout=5s --start-period=60s \
   CMD python -c "import urllib.request,os;urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"TONEARM_PORT\",\"8686\")}/api/info',timeout=4)" || exit 1
 
+COPY docker/entrypoint.sh /usr/local/bin/tonearm-entrypoint
+RUN chmod 755 /usr/local/bin/tonearm-entrypoint
+ENTRYPOINT ["/usr/local/bin/tonearm-entrypoint"]
 CMD ["python", "-m", "server.main"]

@@ -14,7 +14,7 @@
   <Overview>Tonearm: a music server for collectors. Bit-perfect and gapless playback with native DSD to DLNA renderers (Eversolo), AirPlay (Apple TV), Windows/Mac players and phones; a Versions view for comparing masterings, transfers and pressings; provenance and lineage tracking; and a built-in PCM-to-DSD upsampler.</Overview>
   <Category>MediaServer:Music</Category>
   <WebUI>http://[IP]:[PORT:8686]/</WebUI>
-  <ExtraParams>--user 99:100 --restart unless-stopped</ExtraParams>
+  <ExtraParams>--restart unless-stopped</ExtraParams>
   <Config Name="Web UI port" Target="TONEARM_PORT" Default="8686" Mode="" Description="Port for the web app, phone apps and players (host networking)." Type="Variable" Display="always" Required="true" Mask="false">8686</Config>
   <Config Name="Music" Target="/music" Default="/mnt/user/Music" Mode="ro" Description="Your music share. Read-only: Tonearm never writes to it." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/Music</Config>
   <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/tonearm" Mode="rw" Description="Database, artwork cache and settings. Keep it on the cache pool (SSD)." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/tonearm</Config>
