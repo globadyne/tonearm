@@ -40,8 +40,23 @@ def _log_to(name: str):
     print(f"\n----- {time.strftime('%Y-%m-%d %H:%M:%S')} {name} starting -----")
 
 
+def _hide_child_consoles():
+    """The background processes have no console, so every program they start
+    (ffmpeg, the upsampler) would get a console window of its own. Start them
+    all without one. asyncio's subprocesses go through subprocess.Popen too."""
+    if os.name != "nt":
+        return
+    orig = subprocess.Popen.__init__
+
+    def init(self, *args, **kwargs):
+        kwargs["creationflags"] = (kwargs.get("creationflags") or 0) | NO_WINDOW
+        orig(self, *args, **kwargs)
+    subprocess.Popen.__init__ = init
+
+
 def run_server():
     _log_to("server")
+    _hide_child_consoles()
     sys.path.insert(0, str(HERE))
     from server import main as server_main
     server_main.main()
@@ -49,6 +64,7 @@ def run_server():
 
 def run_player(extra: list[str]):
     _log_to("player")
+    _hide_child_consoles()
     sys.path.insert(0, str(HERE / "agent"))
     import tonearm_agent
     sys.argv = ["tonearm_agent", "--server", f"127.0.0.1:{PORT}", "--follow-server", *extra]
