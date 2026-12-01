@@ -28,7 +28,9 @@ function Sheet({ visible, onClose, title, children }: { visible: boolean; onClos
 }
 
 function zoneSubtitle(z: Zone) {
-  if (!z.online) return "Offline";
+  const pw = (z as any).power;
+  if (pw?.state === "waking") return "Turning on…";
+  if (!z.online) return pw?.can_on ? "Off: press play to turn it on" : "Offline";
   if (z.error) return z.error;
   const parts: string[] = [];
   if (z.kind === "upnp") parts.push(z.details?.model || "DLNA renderer", z.native_dsd ? "native DSD" : "PCM only");
@@ -57,7 +59,7 @@ export function ZoneSheet({ visible, onClose }: { visible: boolean; onClose: () 
         const sel = cur?.id === z.id;
         return (
           <Pressable key={z.id} onPress={() => { selectZone(z.id); onClose(); }} accessibilityRole="radio" accessibilityState={{ checked: sel }}
-            style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 12, padding: 12, borderRadius: 10, backgroundColor: sel || pressed ? t.surface2 : "transparent", opacity: z.online ? 1 : 0.6 })}>
+            style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 12, padding: 12, borderRadius: 10, backgroundColor: sel || pressed ? t.surface2 : "transparent", opacity: z.online || (z as any).power?.can_on ? 1 : 0.6 })}>
             <Icon name={zoneIcon(z.kind)} color={sel ? t.accent : t.text} />
             <View style={{ flex: 1 }}>
               <T weight="semibold">{z.name}{z.id === mine ? " (this phone)" : ""}</T>
@@ -72,6 +74,13 @@ export function ZoneSheet({ visible, onClose }: { visible: boolean; onClose: () 
                   <Icon name={z.state === "playing" ? "pause" : "play"} size={16} color={t.onAccent} />
                 </Pressable>
               </>
+            ) : null}
+            {!z.online && (z as any).power?.can_on && (z as any).power?.state !== "waking" ? (
+              <Pressable hitSlop={10} accessibilityLabel={`Turn on ${z.name}`}
+                onPress={() => api(`/api/zones/${encodeURIComponent(z.id)}/power`, { body: { action: "on" } }).catch(() => {})}
+                style={{ width: 34, height: 34, borderRadius: 17, borderWidth: 1, borderColor: t.accent, alignItems: "center", justifyContent: "center" }}>
+                <Icon name="power" size={16} color={t.accent} />
+              </Pressable>
             ) : null}
             {sel ? <Icon name="checkmark" color={t.accent} /> : null}
           </Pressable>

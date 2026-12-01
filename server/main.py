@@ -150,6 +150,7 @@ async def lifespan(app: FastAPI):
     if discovery or config.RENDERERS:
         upnp = UpnpDiscovery(zones, library, media_base)
         upnp.static_only = not discovery
+        zones.upnp = upnp
         tasks.append(asyncio.create_task(upnp.run()))
     if discovery:
         tasks.append(asyncio.create_task(AirPlayDiscovery(zones, library).run()))
@@ -930,11 +931,58 @@ async def zone_play(zone_id: str, request: Request):
     if body.get("shuffle"):
         import random
         random.shuffle(ids)
+    index, position = int(body.get("index", 0)), float(body.get("position", 0))
+
+    async def go():
+        try:
+            await z.guard_start_volume()          # safety: never start louder than the zone's start limit
+        except Exception as e:
+            log.info("start volume guard on %s: %s", z.name, e)
+        await z.play_tracks(ids, index, position)
+
+    if z.kind == "upnp" and not z.online and getattr(z, "mac", None):
+        # switched off: turn it on, then play (the answer comes back at once; the zone shows "waking")
+        async def wake_then_play():
+            if await z.power_on():
+                await asyncio.sleep(2)            # renderers often need a moment after answering
+                await go()
+        asyncio.create_task(wake_then_play())
+        z.power_state = "waking"
+        return z.to_dict()
+    await go()
+    return z.to_dict()
+
+
+@app.post("/api/zones/{zone_id}/power")
+async def zone_power(zone_id: str, request: Request):
+    """{"action": "on" | "off" | "forget"}: Wake-on-LAN, the Eversolo's own power-off,
+    or forget a remembered renderer that's gone for good."""
+    from .zones import power
+    z = _zone(zone_id)
+    if z.kind != "upnp":
+        raise HTTPException(400, "Power control is for network streamers")
+    action = (await request.json()).get("action")
     try:
-        await z.guard_start_volume()          # safety: never start louder than the zone's start limit
-    except Exception as e:
-        log.info("start volume guard on %s: %s", z.name, e)
-    await z.play_tracks(ids, int(body.get("index", 0)), float(body.get("position", 0)))
+        if action == "on":
+            asyncio.create_task(z.power_on())
+            z.power_state = "waking"
+        elif action == "off":
+            if not await z.power_off():
+                raise HTTPException(502, f"{z.name} didn't accept the power-off command")
+        elif action == "forget":
+            if z.online:
+                raise HTTPException(400, f"{z.name} is on; only switched-off streamers can be forgotten")
+            power.forget(z.r.udn)
+            if z._poller:
+                z._poller.cancel()
+            if getattr(zones, "upnp", None):
+                zones.upnp.known.pop(z.r.location, None)
+            zones.remove(z.id)
+            return {"ok": True}
+        else:
+            raise HTTPException(400, "action must be on, off or forget")
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
     return z.to_dict()
 
 

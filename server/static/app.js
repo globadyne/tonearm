@@ -111,7 +111,8 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeZones
 
 function zoneSubtitle(z) {
   const parts = [];
-  if (!z.online) return `<span class="off">Offline</span>`;
+  if (z.power?.state === "waking") return `<span class="off">Turning on…</span>`;
+  if (!z.online) return `<span class="off">${z.power?.can_on ? "Off: press play to turn it on" : "Offline"}</span>`;
   if (z.error) return `<span class="off">${esc(z.error)}</span>`;
   if (z.kind === "upnp") parts.push(z.details?.model || "DLNA renderer", z.native_dsd ? "native DSD" : "PCM only", z.details?.gapless === false ? "gaps between tracks" : "gapless");
   if (z.kind === "airplay") parts.push("AirPlay, up to 16/44.1");
@@ -641,9 +642,10 @@ function zoneCard(z) {
     const np = z.now_playing, playing = z.state === "playing" || z.state === "buffering";
     const sp = z.signal_path || {};
     const cur = z.id === S.zoneId;
-    return `<article class="zone-card ${cur ? "current" : ""} ${z.online ? "" : "offline"}" aria-label="${esc(z.name)}">
+    return `<article class="zone-card ${cur ? "current" : ""} ${z.online ? "" : z.power?.can_on ? "asleep" : "offline"}" aria-label="${esc(z.name)}">
       <header><svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg>
-        <div class="grow"><b>${esc(z.name)}</b><small>${z.online ? (cur ? "Controlled here" : esc(zoneSubtitle(z).replace(/<[^>]+>/g, ""))) : "Offline"}</small></div>
+        <div class="grow"><b>${esc(z.name)}</b><small>${powerLabel(z) || (z.online ? (cur ? "Controlled here" : esc(zoneSubtitle(z).replace(/<[^>]+>/g, ""))) : "Offline")}</small></div>
+        ${powerButton(z)}
         ${playing ? `<span class="lamp ${esc(sp.quality || "")}" title="${esc(qualityLabel(sp.quality))}"></span>` : ""}</header>
       ${np ? `<div class="zc-body">
           <a href="#/album/${encodeURIComponent(np.album_id)}" class="zc-art"><img src="${art(np.album_id, "s")}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"></a>
@@ -653,16 +655,37 @@ function zoneCard(z) {
             ${z.error ? `<div class="lk-err small">${esc(z.error)}</div>` : `<div class="faint small">${playing ? (z.state === "buffering" ? "Starting…" : esc(sp.output || "")) : "Paused"}</div>`}
             <div class="zc-bar"><span data-zpos="${esc(z.id)}" style="width:${np.duration ? Math.min(100, (z.position / np.duration) * 100) : 0}%"></span></div>
             <div class="zc-time faint small">${time(z.position)} / ${time(np.duration)}</div>
-          </div></div>` : `<p class="faint small zc-idle">${z.online ? "Nothing playing" : "Not reachable right now"}</p>`}
+          </div></div>` : `<p class="faint small zc-idle">${z.online ? "Nothing playing" : z.power?.can_on ? "Switched off. Turn it on, or just press play on it." : "Not reachable right now"}</p>`}
       <footer>
         ${np ? `<button class="icon-btn" data-zc="${esc(z.id)}" data-act="previous" aria-label="Previous on ${esc(z.name)}"><svg class="icon"><use href="#i-prev"/></svg></button>
         <button class="icon-btn play" data-zc="${esc(z.id)}" data-act="toggle" aria-label="${playing ? "Pause" : "Play"} on ${esc(z.name)}"><svg class="icon"><use href="${playing ? "#i-pause" : "#i-play"}"/></svg></button>
         <button class="icon-btn" data-zc="${esc(z.id)}" data-act="next" aria-label="Next on ${esc(z.name)}"><svg class="icon"><use href="#i-next"/></svg></button>` : ""}
         ${z.vol ? `<label class="zc-vol"><span class="sr">Volume on ${esc(z.name)}</span><input type="range" min="${z.vol.min}" max="${z.vol.max}" step="${z.vol.step}" value="${z.vol.value ?? z.vol.min}" data-zvol="${esc(z.id)}"><span class="faint small">${esc(volText(z.vol, z.vol.value))}</span></label>` : `<span class="grow"></span>`}
-        ${cur ? `<a class="btn small-btn" href="#/now">Now playing</a>` : `<button class="btn small-btn" data-zsel="${esc(z.id)}" ${z.online ? "" : "disabled"}>Control here</button>`}
+        ${cur ? `<a class="btn small-btn" href="#/now">Now playing</a>` : `<button class="btn small-btn" data-zsel="${esc(z.id)}" ${z.online || z.power?.can_on ? "" : "disabled"}>Control here</button>`}
       </footer></article>`;
 }
+/* Power for network streamers: Wake-on-LAN on, the Eversolo's own power-off */
+function powerLabel(z) {
+  const st = z.power?.state;
+  return st === "waking" ? "Turning on…" : st === "turning_off" ? "Turning off…" : (!z.online && z.power?.can_on) ? "Off" : "";
+}
+function powerButton(z) {
+  const p = z.power;
+  if (!p || p.state === "waking" || p.state === "turning_off") return "";
+  if (!z.online && p.can_on) return `<button class="icon-btn power" data-zpow="${esc(z.id)}" data-pact="on" title="Turn on ${esc(z.name)}" aria-label="Turn on ${esc(z.name)}"><svg class="icon"><use href="#i-power"/></svg></button>`;
+  if (z.online && p.can_off && !(z.state === "playing")) return `<button class="icon-btn power on" data-zpow="${esc(z.id)}" data-pact="off" title="Turn off ${esc(z.name)}" aria-label="Turn off ${esc(z.name)}"><svg class="icon"><use href="#i-power"/></svg></button>`;
+  return "";
+}
+async function zonePower(id, action) {
+  const z = S.zones[id];
+  try {
+    const r = await api(`/api/zones/${encodeURIComponent(id)}/power`, { method: "POST", body: { action } });
+    if (r && r.id) S.zones[id] = r;
+    toast(action === "on" ? `Turning on ${z?.name || "the streamer"}…` : `${z?.name || "Streamer"} turned off`);
+  } catch (e) { toast(e.message); }
+}
 function bindZoneCards(root, rerender) {
+  root.querySelectorAll("[data-zpow]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); zonePower(b.dataset.zpow, b.dataset.pact).then(rerender); });
   root.querySelectorAll("[data-zc]").forEach((b) => b.onclick = () => zoneControl(b.dataset.zc, b.dataset.act));
   root.querySelectorAll("[data-zvol]").forEach((r) => r.onchange = () => zoneControl(r.dataset.zvol, "volume_display", +r.value));
   root.querySelectorAll("[data-zsel]").forEach((b) => b.onclick = () => {
@@ -689,9 +712,11 @@ function renderHomeZones() {
   if (!el) return;
   const active = Object.values(S.zones).filter((z) => z.now_playing && z.state !== "stopped").sort(zoneOrder);
   const idle = Object.values(S.zones).filter((z) => z.online && !(z.now_playing && z.state !== "stopped"));
+  const sleeping = Object.values(S.zones).filter((z) => !z.online && z.power?.can_on);
   el.innerHTML = active.length ? `<div class="zone-grid">${active.map(zoneCard).join("")}</div>`
     : `<div class="home-empty"><p>Nothing is playing right now.</p>
-        ${idle.length ? `<p class="faint small">Ready: ${idle.map((z) => esc(z.name)).join(", ")}</p>` : ""}</div>`;
+        ${idle.length ? `<p class="faint small">Ready: ${idle.map((z) => esc(z.name)).join(", ")}</p>` : ""}
+        ${sleeping.length ? `<p class="faint small">Switched off: ${sleeping.map((z) => `${esc(z.name)} <button class="power-link" data-zpow="${esc(z.id)}" data-pact="on">Turn on</button>`).join(", ")}</p>` : ""}</div>`;
   bindZoneCards(el, renderHomeZones);
   const n = active.filter((z) => z.state === "playing").length;
   const pz = $("#syn-zones");

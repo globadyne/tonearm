@@ -225,12 +225,79 @@ async def knob(req):
 async def subscribe(req):
     return web.Response(status=200, headers={"SID": "uuid:fake-sub", "TIMEOUT": "Second-1800"})
 
-app = web.Application()
+# ---- power: off/on like the real unit (FAKE_MAC, FAKE_CTRL_PORT, FAKE_WOL_PORT) ----
+import asyncio as _aio, socket as _sock
+FAKE_MAC = os.environ.get("FAKE_MAC", "a8:b1:c2:d3:e4:f5")
+power = {"on": os.environ.get("FAKE_START_OFF") != "1", "wakes": 0, "offs": 0}
+
+
+@web.middleware
+async def powered(request, handler):
+    if not power["on"] and request.path not in ("/log", "/knob", "/power"):
+        # switched off: nothing answers (the connection just drops, as with a real unit)
+        request.transport.close()
+        raise web.HTTPServiceUnavailable()
+    return await handler(request)
+
+
+async def ctrl_model(request):
+    if not power["on"]:
+        request.transport.close()
+        raise web.HTTPServiceUnavailable()
+    return web.json_response({"model": "DMP-A8", "net_mac": FAKE_MAC.upper().replace(":", "-"), "ableRemoteBoot": True})
+
+
+async def ctrl_power(request):
+    if request.query.get("tag") == "poweroff" and power["on"]:
+        power["offs"] += 1
+        async def off():
+            await _aio.sleep(1)
+            power["on"] = False
+        _aio.get_event_loop().create_task(off())
+        log.append(("poweroff",))
+    return web.json_response({"status": 200})
+
+
+class _Wol(_aio.DatagramProtocol):
+    def datagram_received(self, data, addr):
+        mac = bytes.fromhex(FAKE_MAC.replace(":", ""))
+        if data[:6] == b"\xff" * 6 and data[6:] == mac * 16 and not power["on"]:
+            power["wakes"] += 1
+            log.append(("wake", addr[0]))
+            async def boot():
+                await _aio.sleep(3)       # boots in a few seconds
+                power["on"] = True
+            _aio.get_event_loop().create_task(boot())
+
+
+async def _side_servers(app):
+    loop = _aio.get_event_loop()
+    s = _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM)
+    s.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
+    s.setsockopt(_sock.SOL_SOCKET, _sock.SO_BROADCAST, 1)
+    s.bind(("0.0.0.0", int(os.environ.get("FAKE_WOL_PORT", "40009"))))
+    await loop.create_datagram_endpoint(_Wol, sock=s)
+    ctrl = web.Application()
+    ctrl.router.add_get("/ControlCenter/getModel", ctrl_model)
+    ctrl.router.add_get("/ZidooMusicControl/v2/setPowerOption", ctrl_power)
+    runner = web.AppRunner(ctrl)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("FAKE_CTRL_PORT", "9529"))).start()
+
+
+async def set_power(request):
+    power["on"] = request.query.get("on") == "1"
+    return web.json_response(power)
+
+
+app = web.Application(middlewares=[powered])
+app.on_startup.append(_side_servers)
+app.router.add_get("/power", set_power)
 app.router.add_get("/desc.xml", lambda r: web.Response(text=DESC, content_type="text/xml"))
 for p in ("/avt", "/rc", "/cm"):
     app.router.add_post(p, control)
     app.router.add_route("SUBSCRIBE", p + "/ev", subscribe)
 app.router.add_get("/knob", knob)
-app.router.add_get("/log", lambda r: web.json_response({"log": log, "problems": problems, "files": st["files"],
+app.router.add_get("/log", lambda r: web.json_response({"log": log, "problems": problems, "files": st["files"], "power": power,
                                                         "art": st["art"], "state": st["state"], "vol": st["vol"]}))
 web.run_app(app, port=PORT, print=None)

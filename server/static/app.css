@@ -740,3 +740,11 @@ details.drawer { border-top-color: color-mix(in srgb, var(--line) 70%, transpare
 /* settings panels inside a zone row: normal wrapping (the row's one-line rule is for its title) */
 .list li .grow .dsp-panel, .list li .grow .dsp-panel div { white-space: normal; overflow: visible; text-overflow: clip; }
 .list li .grow .dsp-panel .eq-bands-wrap { overflow-x: auto; }
+
+/* streamer power */
+.zone-card .icon-btn.power { color: var(--muted); }
+.zone-card .icon-btn.power:hover { color: var(--amber); background: var(--surface-2); }
+.zone-card.asleep header b, .zone-card.asleep .zc-idle { opacity: .7; }
+.zone-card.asleep .icon-btn.power { color: var(--amber); }
+.home-empty button.power-link { background: none; border: 0; padding: 0 2px; color: var(--amber); font: inherit; font-weight: 600; cursor: pointer; }
+.home-empty button.power-link:hover { text-decoration: underline; }

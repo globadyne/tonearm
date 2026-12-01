@@ -77,10 +77,16 @@ class Renderer:
         self.services: dict[str, str] = {}
         self.name = self.udn = self.manufacturer = self.model = ""
         self.sink_protocols: set[str] = set()
+        self.xml = ""
 
-    async def load(self):
-        async with self.session.get(self.location, timeout=aiohttp.ClientTimeout(total=5)) as r:
-            text = await r.text()
+    async def load(self, cached: dict | None = None):
+        """Read the device description (from the renderer, or as remembered while it's off)."""
+        if cached:
+            text = cached["xml"]
+        else:
+            async with self.session.get(self.location, timeout=aiohttp.ClientTimeout(total=5)) as r:
+                text = await r.text()
+        self.xml = text
         root = ET.fromstring(text)
         dev = root.find("d:device", _NS)
         base = self.location
@@ -99,6 +105,9 @@ class Renderer:
                     self.services[want] = urllib.parse.urljoin(base, ctrl)
         if AVT not in self.services:
             raise ValueError("no AVTransport")
+        if cached:
+            self.sink_protocols = set(cached.get("sink") or [])
+            return
         try:
             res = await self.call(CM, "GetProtocolInfo", {})
             self.sink_protocols = {p.strip() for p in (res.get("Sink") or "").split(",") if p.strip()}
@@ -195,6 +204,96 @@ class UpnpZone(Zone):
         self._volume_busy = False
         self.details = {"manufacturer": renderer.manufacturer, "model": renderer.model,
                         "dsd": self.native_dsd, "gapless": None}
+        # power: on with Wake-on-LAN (MAC learned while it's on), off via the Eversolo's own API
+        from . import power
+        saved = power.load().get(renderer.udn, {})
+        self.mac: str | None = saved.get("mac")
+        self.eversolo = power.is_eversolo(renderer.manufacturer, renderer.model)
+        self.power_state: str | None = None      # None (follows online) | waking | turning_off
+        self._learned = False
+        self.rediscover = None                   # set by discovery: look for the renderer now
+
+    def to_dict(self) -> dict:
+        d = super().to_dict()
+        state = self.power_state or ("on" if self.online else "off")
+        d["power"] = {"state": state, "can_on": bool(self.mac), "can_off": self.eversolo and self.online}
+        return d
+
+    @property
+    def ip(self) -> str | None:
+        from . import power
+        return power.host_of(self.r.location)
+
+    async def _learn(self):
+        """While it's on: remember the renderer, and its MAC for waking it later."""
+        from . import power
+        self._learned = True
+        mac = None
+        if self.eversolo:
+            info = await power.eversolo_info(self.r.session, self.ip)
+            if info:
+                mac = power.norm_mac(info.get("net_mac") or info.get("mac"))
+        mac = mac or await asyncio.to_thread(power.arp_mac, self.ip or "")
+        if mac and mac != self.mac:
+            log.info("%s: MAC %s (for turning it on)", self.name, mac)
+            self.mac = mac
+            self.notify()
+        power.remember(self.r.udn, location=self.r.location, xml=self.r.xml, sink=sorted(self.r.sink_protocols),
+                       name=self.name, mac=self.mac, eversolo=self.eversolo)
+
+    async def power_on(self, wait: float = 90.0) -> bool:
+        """Wake the renderer and wait until it answers again."""
+        from . import power
+        if self.online and self.power_state is None:
+            return True
+        if not self.mac:
+            raise RuntimeError(f"{self.name} can't be turned on from here yet: Tonearm learns how "
+                               "the first time it sees it switched on")
+        self.power_state = "waking"
+        self.error = None
+        self.notify()
+        try:
+            await power.wake(self.mac, self.ip)
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < wait:
+                if self.online and await self._answers():
+                    log.info("%s is on (%.0f s)", self.name, time.monotonic() - t0)
+                    return True
+                if self.rediscover and int(time.monotonic() - t0) % 6 == 0:
+                    asyncio.create_task(self.rediscover())        # its address may have changed
+                if int(time.monotonic() - t0) % 15 == 14:
+                    await power.wake(self.mac, self.ip)            # some need a second nudge
+                await asyncio.sleep(1.0)
+            self.error = f"{self.name} didn't come on. Is wake from network enabled on it?"
+            return False
+        finally:
+            self.power_state = None
+            self.notify()
+
+    async def _answers(self) -> bool:
+        try:
+            await self.r.call(AVT, "GetTransportInfo", {})
+            return True
+        except Exception:
+            return False
+
+    async def power_off(self) -> bool:
+        from . import power
+        if not self.eversolo:
+            raise RuntimeError(f"{self.name} has no network power-off; use its remote")
+        try:
+            await self.stop()
+        except Exception:
+            pass
+        self.power_state = "turning_off"
+        self.notify()
+        ok = await power.eversolo_power_off(self.r.session, self.ip)
+        if ok:
+            await asyncio.sleep(3)
+            self.online = False
+        self.power_state = None
+        self.notify()
+        return ok
 
     # ----- URLs & metadata -----
     def _delivery(self, track: dict) -> tuple[str, str, bool]:
@@ -523,13 +622,20 @@ class UpnpZone(Zone):
                     if await self._sync_volume():
                         self.notify()
                 fails = 0
-                self.online = True
+                if not self.online:
+                    self.online = True
+                    self.error = None
+                    self.notify()
+                if not self._learned:
+                    asyncio.create_task(self._learn())
             except Exception as e:
                 fails += 1
-                if fails >= 5:
+                if fails >= 5 and self.online:
                     self.online = False
-                    self.error = f"renderer unreachable: {e}"
+                    self.error = None if self.mac else f"renderer unreachable: {e}"
                     self.notify()
+                if not self.online:
+                    await asyncio.sleep(4.0)        # switched off: look less often
                 continue
             await self._reconcile(info.get("CurrentTransportState"), pos)
 
@@ -592,30 +698,74 @@ class UpnpDiscovery:
         self.known: dict[str, UpnpZone] = {}
         self.static_only = False
 
+    def _add(self, r: Renderer, online: bool = True):
+        zone = UpnpZone(r, self.library, self.manager.notify, self.media_base_fn())
+        zone.online = online
+        zone.rediscover = self.search_once
+        self.known[r.location] = zone
+        self.manager.add(zone)
+        zone._ensure_poller()
+        return zone
+
+    async def _restore(self):
+        """Renderers seen before: shown (as off) even when they're switched off now."""
+        from . import power
+        for udn, saved in power.load().items():
+            if not saved.get("xml") or any(z.r.udn == udn for z in self.known.values()):
+                continue
+            r = Renderer(saved["location"], self.session)
+            try:
+                await r.load(cached=saved)
+            except Exception:
+                continue
+            zone = self._add(r, online=False)
+            log.info("remembered renderer: %s (%s)", r.name, "can be turned on" if zone.mac else "off")
+
+    async def search_once(self):
+        """One discovery pass (also run while waking a renderer: it may come back at a new address)."""
+        from .. import config
+        if self._searching:
+            return
+        self._searching = True
+        try:
+            locations = set(config.RENDERERS)
+            if not self.static_only:
+                locations |= await ssdp_search()
+            for loc in locations:
+                if loc in self.known:
+                    continue
+                r = Renderer(loc, self.session)
+                try:
+                    await r.load()
+                except Exception as e:
+                    log.debug("skip renderer %s: %s", loc, e)
+                    continue
+                same = next((z for z in self.known.values() if z.r.udn == r.udn), None)
+                if same is not None:
+                    if same.r.location != loc:
+                        # the same renderer at a new address (it restarted): follow it
+                        log.info("%s moved to %s", r.name, loc)
+                        self.known.pop(same.r.location, None)
+                        same.r = r
+                        same.native_dsd = r.dsd_capable
+                        same._learned = False
+                        self.known[loc] = same
+                    continue
+                zone = self._add(r)
+                log.info("renderer found: %s (%s %s) DSD=%s", r.name, r.manufacturer, r.model, zone.native_dsd)
+        finally:
+            self._searching = False
+
     async def run(self):
         self.session = aiohttp.ClientSession()
+        self._searching = False
+        try:
+            await self._restore()
+        except Exception:
+            log.exception("couldn't restore remembered renderers")
         while True:
             try:
-                from .. import config
-                locations = set(config.RENDERERS)
-                if not self.static_only:
-                    locations |= await ssdp_search()
-                for loc in locations:
-                    if loc in self.known:
-                        continue
-                    r = Renderer(loc, self.session)
-                    try:
-                        await r.load()
-                    except Exception as e:
-                        log.debug("skip renderer %s: %s", loc, e)
-                        continue
-                    if any(z.r.udn == r.udn for z in self.known.values()):
-                        continue
-                    zone = UpnpZone(r, self.library, self.manager.notify, self.media_base_fn())
-                    self.known[loc] = zone
-                    self.manager.add(zone)
-                    zone._ensure_poller()
-                    log.info("renderer found: %s (%s %s) DSD=%s", r.name, r.manufacturer, r.model, zone.native_dsd)
+                await self.search_once()
             except Exception:
                 log.exception("SSDP discovery failed")
             await asyncio.sleep(60)
