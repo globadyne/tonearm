@@ -25,6 +25,8 @@ import sys
 import threading
 import time
 import urllib.request
+# Tonearm only talks to servers on the home network: ignore any web proxy set on this computer
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
 import webbrowser
 from pathlib import Path
 

@@ -611,6 +611,17 @@ class Player:
 DISCOVERY_PORT = 8687
 
 
+def no_proxy(websockets) -> dict:
+    """The server is on the home network: never route the player through a web
+    proxy set on this computer (websockets 15+ follows the system's proxy
+    settings, and a proxy turns a working LAN connection into 'HTTP 403')."""
+    import inspect
+    try:
+        return {"proxy": None} if "proxy" in inspect.signature(websockets.connect.__init__).parameters else {}
+    except (TypeError, ValueError):
+        return {}
+
+
 def discover_server(timeout: float = 1.5) -> str | None:
     """Find a Tonearm server: ask this computer first, then broadcast on the LAN."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -707,7 +718,7 @@ async def run(args):
         url = f"ws://{server}/ws/agent"
         cfg["server"] = server
         try:
-            async with websockets.connect(url, max_size=None, ping_interval=20, open_timeout=5) as ws:
+            async with websockets.connect(url, max_size=None, ping_interval=20, open_timeout=5, **no_proxy(websockets)) as ws:
                 save_config(cfg)
                 connected_once, lost_since = True, None
                 log.info("connected to %s as '%s'", server, name)
