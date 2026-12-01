@@ -801,3 +801,9 @@ details.drawer { border-top-color: color-mix(in srgb, var(--line) 70%, transpare
   background: none; color: var(--text); cursor: pointer; font: inherit; text-align: left; }
 .zp-zone:hover { border-color: var(--amber); }
 @media (max-width: 699px) { #t-zone { display: none; } #t-volchip { min-width: 0; } #t-volchip span { font-size: 11px; } }
+/* zone cards on narrow screens: the volume gets its own full-width row */
+@media (max-width: 600px) {
+  .zone-card footer { flex-wrap: wrap; row-gap: 10px; }
+  .zone-card footer .zc-vol { order: 5; flex: 1 1 100%; padding: 0; }
+  .zone-card footer .btn.small-btn { margin-left: auto; }
+}
