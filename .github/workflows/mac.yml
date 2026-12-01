@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-latest       # Apple silicon
+          - runner: macos-15           # Apple silicon (macos-latest kept timing out waiting for a machine)
             kind: AppleSilicon
           - runner: macos-15-intel     # Intel
             kind: Intel
