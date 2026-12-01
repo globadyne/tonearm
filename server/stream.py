@@ -109,7 +109,22 @@ def plan(track: dict, mode: str, rates: set | None = None,
             sp.quality = "converted" if sp.steps else "lossless"
         return fmt, sp
 
-    # native
+    # native: players open the DAC as stereo. Mono goes to both channels (samples
+    # unchanged); multichannel is folded down (a 2-channel DAC can't open 6).
+    if ch == 1 and not track["is_dsd"]:
+        sp.steps.append("Mono → both channels (samples unchanged)")
+        ch = 2
+    elif ch > 2:
+        sp.steps.append(f"{ch}ch → stereo downmix")
+        if track["is_dsd"]:
+            rate = 176400 if track["sample_rate"] <= 2822400 else 352800
+            if rates and rate not in rates:
+                rate = best_rate(rates, rate)
+            sp.steps.insert(0, "Multichannel DSD → PCM (DSD can't be downmixed as DSD)")
+            sp.output = f"PCM 24/{rate / 1000:g}"
+            sp.quality = "converted"
+            return Format("pcm", rate, 2, "s32le", 24), sp
+        ch = 2
     if track["is_dsd"]:
         if track.get("codec") == "DST":
             rate = 176400 if track["sample_rate"] <= 2822400 else 352800
@@ -151,6 +166,8 @@ def plan(track: dict, mode: str, rates: set | None = None,
         fmt = Format("pcm", rate, ch, "s16le", 16)
     else:
         fmt = Format("pcm", rate, ch, "s32le", min(bits, 32))
+    if any("downmix" in x for x in sp.steps):
+        sp.quality = "converted"
     sp.steps.append("Decode (lossless, no processing)")
     sp.output = f"PCM {fmt.bits}/{rate / 1000:g}"
     if track.get("codec") in ("MP3", "AAC", "Vorbis", "Opus"):
@@ -158,7 +175,13 @@ def plan(track: dict, mode: str, rates: set | None = None,
     return fmt, sp
 
 
-async def _ffmpeg_pcm(path: str, fmt: Format, start: float, mode: str, convert: bool = False) -> AsyncIterator[bytes]:
+def mono_to_stereo(src_ch, out_ch) -> str | None:
+    """ffmpeg's own mono->stereo lowers the level 3 dB; this copies the samples as they are."""
+    return "pan=stereo|c0=c0|c1=c0" if src_ch == 1 and out_ch == 2 else None
+
+
+async def _ffmpeg_pcm(path: str, fmt: Format, start: float, mode: str, convert: bool = False,
+                      src_ch: int | None = None) -> AsyncIterator[bytes]:
     args = [config.FFMPEG, "-nostdin", "-v", "error"]
     if start > 0:
         args += ["-ss", f"{start:.3f}"]
@@ -167,10 +190,15 @@ async def _ffmpeg_pcm(path: str, fmt: Format, start: float, mode: str, convert: 
     if mode == "airplay":
         afilter.append(config.resample_filter(44100, dither=True))
         args += ["-ac", "2"]
-    elif convert:
-        afilter.append(config.resample_filter(fmt.rate))
+    else:
+        if mono_to_stereo(src_ch, fmt.channels):
+            afilter.append(mono_to_stereo(src_ch, fmt.channels))
+        if convert:
+            afilter.append(config.resample_filter(fmt.rate))
     args += ["-af", ",".join(afilter)] if afilter else []
     codec = "pcm_s16le" if fmt.sample_fmt == "s16le" else "pcm_s32le"
+    if mode != "airplay":
+        args += ["-ac", str(fmt.channels)]
     args += ["-ar", str(fmt.rate), "-c:a", codec, "-f", fmt.sample_fmt, "-"]
     proc = await asyncio.create_subprocess_exec(
         *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -309,7 +337,7 @@ class Program:
         if fmt.sample_fmt == "s16le":
             sp.steps.append("TPDF dither to 16 bit")
         sp.quality = "eq"
-        return ("pcm", fmt.rate, ch, fmt.sample_fmt), fmt, sp
+        return ("pcm", fmt.rate, fmt.channels, fmt.sample_fmt), fmt, sp
 
     def _up_key(self, track):
         r = self._route(track)
@@ -337,7 +365,7 @@ class Program:
                     eng.tracks[j] = rec
                     before = eng.frames_in
 
-                    feed = asyncio.create_task(eng.feed(t["path"], st, t.get("sample_rate")))
+                    feed = asyncio.create_task(eng.feed(t["path"], st, t.get("sample_rate"), t.get("channels")))
                     try:
                         while not feed.done():
                             await asyncio.sleep(0.05)
@@ -416,6 +444,7 @@ class Program:
                 chunks = _dop(track["path"], fmt, start, self.encoder)
             else:
                 chunks = _ffmpeg_pcm(track["path"], fmt, start, self.mode,
-                                     convert=self.mode == "native" and sp.quality == "converted")
+                                     convert=self.mode == "native" and sp.quality == "converted",
+                                     src_ch=track.get("channels"))
             yield Segment(i, track, fmt, sp, start, chunks)
             i, start = i + 1, 0.0

@@ -186,14 +186,19 @@ class Engine:
             left -= len(data)
             yield data
 
-    async def feed(self, path: str, start: float = 0.0, src_rate: int | None = None):
+    async def feed(self, path: str, start: float = 0.0, src_rate: int | None = None, src_ch: int | None = None):
         """Decode one track into the engine (called by the writer, in order)."""
         args = [config.FFMPEG, "-nostdin", "-v", "error"]
         if start > 0:
             args += ["-ss", f"{start:.3f}"]
         args += ["-i", path, "-map", "0:a:0", "-ac", str(self.channels)]
+        filters = []
+        if src_ch == 1 and self.channels == 2:
+            filters.append("pan=stereo|c0=c0|c1=c0")                  # mono to both channels at its own level
         if src_rate and src_rate != self.in_rate:
-            args += ["-af", config.resample_filter(self.in_rate)]     # the device can't take the file's rate
+            filters.append(config.resample_filter(self.in_rate))      # the device can't take the file's rate
+        if filters:
+            args += ["-af", ",".join(filters)]
         args += ["-ar", str(self.in_rate), "-c:a", "pcm_f64le", "-f", "f64le", "-"]
         dec = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         frame = 8 * self.channels
