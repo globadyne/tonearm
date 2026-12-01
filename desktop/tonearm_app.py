@@ -82,6 +82,21 @@ def _my_addresses() -> set[str]:
     return ips
 
 
+def _bounded(fn, seconds: float, default):
+    """fn() in a daemon thread, giving up after `seconds` (a stuck network call can't hang the app)."""
+    out = {"v": default}
+
+    def run():
+        try:
+            out["v"] = fn()
+        except Exception as e:
+            print("background call failed:", e)
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(seconds)
+    return out["v"]
+
+
 def find_servers(timeout: float = 1.5) -> list[dict]:
     """Tonearm servers on other computers on the network (a NAS, Unraid, a Linux box…).
 
@@ -298,23 +313,33 @@ button.primary{background:#f0b54a;border-color:#f0b54a;color:#1c1713;font-weight
 <div class="foot"><button onclick="pywebview.api.cancel()">Cancel</button><button class="primary" onclick="save()">Use this server</button></div>
 <script>
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+let current='local', found=[], forced=null;
+function draw(searching){
+  const opts=[{url:'local', name:'This computer', sub:'Tonearm hosts the library here'}].concat(
+    found.map(f=>({url:f.url, name:f.name, sub:f.url.replace('http://','')})));
+  if (current!=='local' && !found.some(f=>f.url===current)) opts.push({url:current, name:'Current server', sub:current.replace('http://','')});
+  const chosen=document.querySelector('input[name=s]:checked')?.value;
+  document.getElementById('list').innerHTML = opts.map(o=>`<label class="opt"><input type="radio" name="s" value="${esc(o.url)}" ${o.url===(chosen||current)?'checked':''}><span><b>${esc(o.name)}</b><small>${esc(o.sub)}</small></span></label>`).join('')
+    + `<p style="margin:4px 2px 12px">${searching?'Looking for Tonearm servers on your network…':(found.length?'':'No other Tonearm server answered on this network. Enter its address below (for example 192.168.0.106).')}</p>`;
+}
 async function load(){
-  const st = await pywebview.api.state();
-  const opts = [{url:'local', name:'This computer', sub:'Tonearm hosts the library here'}].concat(
-    st.found.map(f=>({url:f.url, name:f.name, sub:f.url.replace('http://','')})));
-  if (st.current!=='local' && !st.found.some(f=>f.url===st.current)) opts.push({url:st.current, name:'Current server', sub:st.current.replace('http://','')});
-  document.getElementById('list').innerHTML = opts.map(o=>`<label class="opt"><input type="radio" name="s" value="${esc(o.url)}" ${o.url===st.current?'checked':''}><span><b>${esc(o.name)}</b><small>${esc(o.sub)}</small></span></label>`).join('')
-    + (st.found.length ? '' : '<p style="margin:4px 2px 12px">No other Tonearm server answered on this network. Enter its address below if it\'s on another subnet.</p>');
+  draw(true);                                   // usable at once; the search fills in
+  try { current = (await pywebview.api.current()) || 'local'; draw(true); } catch(e) {}
+  try { found = (await pywebview.api.search()) || []; } catch(e) { found = []; }
+  draw(false);
 }
 async function save(){
   const sel = document.querySelector('input[name=s]:checked'); if(!sel) return;
   let v = sel.value; if (v==='manual') v = document.getElementById('addr').value.trim();
+  if (!v) { document.getElementById('msg').textContent = 'Enter the address of the server first.'; return; }
   document.getElementById('msg').textContent = 'Checking…';
-  const r = await pywebview.api.choose(v);
+  const r = await pywebview.api.choose(v, forced===v);
+  if (r && r.ask) { forced = v; document.getElementById('msg').textContent = r.message + ' Press "Use this server" again to use it anyway.'; return; }
   document.getElementById('msg').textContent = r || '';
 }
 document.getElementById('addr').addEventListener('focus',()=>document.querySelector('input[value=manual]').checked=true);
 window.addEventListener('pywebviewready', load);
+draw(true);
 </script></body></html>"""
 
 
@@ -330,21 +355,29 @@ def run_chooser():
         def __init__(self):
             self._win = None
 
-        def state(self):
-            return {"current": load_cfg().get("server", "local"), "found": find_servers(2.0)}
+        def current(self):
+            return load_cfg().get("server", "local")
 
-        def choose(self, value):
+        def search(self):
+            # always answers within a few seconds, whatever the network does
+            return _bounded(lambda: find_servers(2.0), 5.0, [])
+
+        def choose(self, value, anyway=False):
+            print("chooser: use", value, "(anyway)" if anyway else "")
             if value != "local":
                 v = value if value.startswith("http") else "http://" + value
                 if not v.split("://", 1)[1].split("/")[0].count(":"):
                     v += ":8686"
-                try:
-                    with urllib.request.urlopen(v.rstrip("/") + "/api/info", timeout=3) as r:
-                        if not json.load(r).get("tonearm"):
-                            raise ValueError
-                except Exception:
-                    return f"No Tonearm server answered at {v}."
-                value = v.rstrip("/")
+                v = v.rstrip("/")
+
+                def probe():
+                    with urllib.request.urlopen(v + "/api/info", timeout=3) as r:
+                        return bool(json.load(r).get("tonearm"))
+                ok = _bounded(probe, 5.0, False)
+                if not ok and not anyway:
+                    print("chooser: no answer from", v)
+                    return {"ask": True, "message": f"No Tonearm server answered at {v}."}
+                value = v
             cfg = load_cfg()
             cfg["server"] = value
             save_cfg(cfg)
@@ -646,7 +679,7 @@ class Tray:
         def scout():
             # keep the list of other servers fresh for the menu
             while not self.quitting:
-                self.others = find_servers()
+                self.others = _bounded(find_servers, 6.0, self.others)
                 try:
                     self.icon.update_menu()
                 except Exception:
@@ -659,7 +692,7 @@ class Tray:
                 # First run. A Tonearm server already on the network (a NAS, Unraid
                 # or Linux box) is used automatically; this computer then only plays.
                 # If none answers, ask rather than quietly hosting a second library.
-                self.others = find_servers(2.0)
+                self.others = _bounded(lambda: find_servers(2.0), 6.0, [])
                 if self.others:
                     self.cfg["server"] = self.others[0]["url"]
                     save_cfg(self.cfg)
