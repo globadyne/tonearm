@@ -169,10 +169,20 @@ class Analyzer(threading.Thread):
         self.on_done = None   # callback(track_id) when a priority track is ready
         self.wake = threading.Event()
         self.state = {"running": False, "done": 0, "current": None}
+        self._times: list[tuple[float, int]] = []    # (time, done) samples for the rate
         self.priority: list[int] = []
         self.plock = threading.Lock()
         self.pwake = threading.Event()
         threading.Thread(target=self._priority_loop, daemon=True, name="analyzer-now").start()
+
+    def rate(self) -> float | None:
+        """Tracks per second over the last few minutes."""
+        now = time.monotonic()
+        recent = [x for x in self._times if now - x[0] < 300]
+        if len(recent) < 3 or not self.state["running"]:
+            return None
+        (t0, d0), (t1, d1) = recent[0], recent[-1]
+        return (d1 - d0) / (t1 - t0) if t1 > t0 else None
 
     def kick(self):
         self.wake.set()
@@ -237,3 +247,6 @@ class Analyzer(threading.Thread):
                     self.state["current"] = t["path"]
                     self.library.store_analysis(t["id"], t["mtime"], res)
                     self.state["done"] += 1
+                    self._times.append((time.monotonic(), self.state["done"]))
+                    if len(self._times) > 400:
+                        del self._times[:200]

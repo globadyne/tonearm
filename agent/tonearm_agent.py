@@ -1,8 +1,9 @@
 """Tonearm Agent: bit-perfect endpoint for Windows (also runs on macOS/Linux).
 
-Plays what Tonearm Core streams to it through WASAPI in exclusive mode, which
-bypasses the Windows mixer: no resampling, no volume, no effects. DSD arrives
-as DoP and reaches the DAC untouched, so a DoP-capable DAC plays it natively.
+Plays what Tonearm Core streams to it through the DAC's ASIO driver, or WASAPI
+in exclusive mode; both bypass the Windows mixer: no resampling, no volume, no
+effects. DSD arrives as DoP and reaches the DAC untouched, so a DoP-capable DAC
+plays it natively.
 
     tonearm_agent.exe --server 192.168.1.20:8686 --device "Holo"
     tonearm_agent.exe --list            (show output devices)
@@ -28,10 +29,18 @@ from pathlib import Path
 
 import numpy as np
 
+# Windows: load the ASIO-capable PortAudio build so DAC makers' ASIO drivers are
+# offered next to WASAPI. Must be set before sounddevice is imported. Set
+# TONEARM_NO_ASIO=1 to skip it if a misbehaving ASIO driver causes trouble.
+if platform.system() == "Windows" and not os.environ.get("TONEARM_NO_ASIO"):
+    os.environ.setdefault("SD_ENABLE_ASIO", "1")
+
 log = logging.getLogger("tonearm-agent")
 VERSION = "1.0"
 
 DOP_SILENCE = 0x69
+WIDTH = {"s16le": 2, "s32le": 4, "u8": 1}            # bytes per sample on the wire
+DEV_WIDTH = {"int16": 2, "int24": 3, "int32": 4, "dsd8": 1}
 
 
 def config_path() -> Path:
@@ -52,8 +61,18 @@ def save_config(cfg: dict):
 
 
 # ---------------------------------------------------------------- output backends
+PROBE_RATES = (44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000)
+
+
 class Output:
     """Opens a device for one exact format; pulls audio from a Player."""
+
+    def supported_rates(self) -> list[int] | None:
+        return None
+
+    def supported_dsd_rates(self) -> list[int] | None:
+        """DSD rates (Hz) the device plays natively; None if it has no DSD mode."""
+        return None
 
     def open(self, fmt: dict, pull):
         raise NotImplementedError
@@ -68,41 +87,202 @@ class Output:
         pass
 
 
+class AudioThread:
+    """One thread owns the sound system. PortAudio is initialised on it, and every
+    device list, open, start, stop and close runs on it. ASIO drivers (and COM,
+    which WASAPI uses) only load from the thread that initialised them; opening a
+    device from another thread fails with 'Failed to load ASIO driver'."""
+
+    def __init__(self):
+        import queue
+        self.q = queue.Queue()
+        self.thread = threading.Thread(target=self._run, daemon=True, name="audio")
+        self.thread.start()
+
+    def _run(self):
+        if platform.system() == "Windows":
+            try:   # make this thread's COM apartment explicit before PortAudio loads drivers
+                import ctypes
+                ctypes.windll.ole32.CoInitializeEx(None, 0x2)   # COINIT_APARTMENTTHREADED
+            except Exception:
+                pass
+        import queue as _q
+        pump = None
+        if platform.system() == "Windows":
+            try:
+                from asio_dsd import pump_messages as pump
+            except Exception:
+                pump = None
+        while True:
+            try:
+                fn, box, done = self.q.get(timeout=0.01 if pump else None)
+            except _q.Empty:
+                pump()          # ASIO drivers on this thread may need their window messages
+                continue
+            try:
+                box["result"] = fn()
+            except BaseException as e:      # handed back to the caller
+                box["error"] = e
+            done.set()
+
+    def call(self, fn):
+        if threading.current_thread() is self.thread:
+            return fn()
+        box, done = {}, threading.Event()
+        self.q.put((fn, box, done))
+        done.wait()
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+
+_audio: AudioThread | None = None
+
+
+def audio() -> AudioThread:
+    global _audio
+    if _audio is None:
+        _audio = AudioThread()
+    return _audio
+
+
+def _sd():
+    import sounddevice   # first import (and PortAudio initialisation) happens on the audio thread
+    return sounddevice
+
+
 class SoundDeviceOutput(Output):
     def __init__(self, device):
-        import sounddevice as sd
-        self.sd = sd
+        self.sd = audio().call(_sd)
         self.device = device
         self.stream = None
         self.dtype = None
+        self.dsd = None            # AsioDsdOutput while playing native DSD
+        self._dsd_rates = "unknown"
 
     @staticmethod
     def list_devices():
-        import sounddevice as sd
-        apis = sd.query_hostapis()
-        out = []
-        for i, d in enumerate(sd.query_devices()):
-            if d["max_output_channels"] <= 0:
-                continue
-            api = apis[d["hostapi"]]["name"]
-            if platform.system() == "Windows" and "WASAPI" not in api and "ASIO" not in api:
-                continue
-            out.append({"id": str(i), "name": f"{d['name']} ({api})", "api": api,
-                        "channels": d["max_output_channels"],
-                        "default_rate": d["default_samplerate"]})
-        return out
+        def work():
+            sd = _sd()
+            apis = sd.query_hostapis()
+            out = []
+            for i, d in enumerate(sd.query_devices()):
+                if d["max_output_channels"] <= 0:
+                    continue
+                api = apis[d["hostapi"]]["name"]
+                if platform.system() == "Windows" and "WASAPI" not in api and "ASIO" not in api:
+                    continue
+                label = "ASIO" if "ASIO" in api else ("WASAPI exclusive" if "WASAPI" in api else api)
+                out.append({"id": str(i), "name": f"{d['name']} ({label})", "api": api,
+                            "channels": d["max_output_channels"],
+                            "default_rate": d["default_samplerate"]})
+            # ASIO first: a DAC's own driver is the most direct path when it has one
+            out.sort(key=lambda d: (0 if "ASIO" in d["api"] else 1, d["name"].lower()))
+            return out
+        return audio().call(work)
+
+    @staticmethod
+    def default_device():
+        """Windows' default playback device, as its WASAPI entry (what the user hears today)."""
+        def work():
+            sd = _sd()
+            for api in sd.query_hostapis():
+                if "WASAPI" in api["name"] and api.get("default_output_device", -1) >= 0:
+                    return str(api["default_output_device"])
+            try:
+                return str(sd.default.device[1])
+            except Exception:
+                return None
+        return audio().call(work)
 
     def _extra(self):
-        info = self.sd.query_devices(self.device)
+        info = self.sd.query_devices(int(self.device))
         api = self.sd.query_hostapis(info["hostapi"])["name"]
         if "WASAPI" in api:
             return self.sd.WasapiSettings(exclusive=True)
-        return None
+        if "Core Audio" in api:
+            # set the DAC to the track's own rate and refuse any conversion: bit-perfect on a Mac
+            return self.sd.CoreAudioSettings(change_device_parameters=True, fail_if_conversion_required=True)
+        return None   # ASIO is exclusive by design; PortAudio pads 16/24-bit into the driver's 32-bit format losslessly
+
+    def supported_rates(self) -> list[int] | None:
+        """Ask the driver which sample rates it accepts for 2-channel 32-bit output
+        (exclusive mode for WASAPI). Tonearm converts only when a file needs a rate
+        that isn't listed."""
+        def work():
+            ok = []
+            for r in PROBE_RATES:
+                try:
+                    self.sd.check_output_settings(device=int(self.device), channels=2, dtype="int32",
+                                                  samplerate=r, extra_settings=self._extra())
+                    ok.append(r)
+                except Exception:
+                    pass
+            return ok or None
+        try:
+            return audio().call(work)
+        except Exception:
+            return None
+
+    def _asio_clsid(self):
+        """The ASIO driver behind this device, if it is an ASIO device."""
+        if platform.system() != "Windows" or os.environ.get("TONEARM_NO_NATIVE_DSD"):
+            return None
+        if hasattr(self, "_clsid"):
+            return self._clsid
+        self._clsid = self._find_clsid()
+        return self._clsid
+
+    def _find_clsid(self):
+        try:
+            info = self.sd.query_devices(int(self.device))
+            if "ASIO" not in self.sd.query_hostapis(info["hostapi"])["name"]:
+                return None
+            import asio_dsd
+            return asio_dsd.find_driver(info["name"])
+        except Exception as e:
+            log.info("no native DSD: %s", e)
+            return None
+
+    def supported_dsd_rates(self) -> list[int] | None:
+        """Switch the ASIO driver into DSD mode briefly and ask which DSD rates it takes."""
+        if self._dsd_rates != "unknown":
+            return self._dsd_rates
+
+        def work():
+            clsid = self._asio_clsid()
+            if not clsid:
+                return None
+            import asio_dsd
+            rates = asio_dsd.probe_dsd_rates(clsid)
+            log.info("native DSD rates: %s", ", ".join(f"DSD{r // 44100}" for r in rates) or "none")
+            return rates or None
+        try:
+            self._dsd_rates = audio().call(work)
+        except Exception as e:
+            log.warning("native DSD probe failed: %s", e)
+            self._dsd_rates = None
+        return self._dsd_rates
 
     def open(self, fmt: dict, pull):
+        return audio().call(lambda: self._open(fmt, pull))
+
+    def _open(self, fmt: dict, pull):
         """Try container formats that carry the samples unchanged."""
-        self.close()
+        self._close()
         rate, ch = fmt["rate"], fmt["channels"]
+        if fmt["kind"] == "dsd":
+            clsid = self._asio_clsid()
+            if not clsid:
+                raise RuntimeError("native DSD needs the DAC's ASIO driver")
+            import asio_dsd
+            # PortAudio keeps per-driver ASIO state; shut it down while Tonearm
+            # drives the ASIO driver directly, so the two never meet
+            self._portaudio(False)
+            self.dsd = asio_dsd.AsioDsdOutput(clsid)
+            self.dtype = self.dsd.open(fmt, pull)
+            return self.dtype
+        self._portaudio(True)
         if fmt["sample_fmt"] == "s16le" and fmt["kind"] == "pcm":
             candidates = ["int16", "int32", "int24"]
         else:
@@ -115,21 +295,41 @@ class SoundDeviceOutput(Output):
                     extra_settings=self._extra(), latency="high",
                     callback=lambda out, frames, t, status: pull(out, frames))
                 self.dtype = dtype
-                log.info("device open: %s Hz, %s ch, %s (exclusive)", rate, ch, dtype)
+                log.info("device open: %s Hz, %s ch, %s", rate, ch, dtype)
                 return dtype
             except Exception as e:
                 last = e
         raise RuntimeError(f"device refused {rate} Hz / {ch} ch: {last}")
 
+    def _portaudio(self, on: bool):
+        """Switch PortAudio off for native DSD and back on for PCM (audio thread)."""
+        if on == getattr(self, "_pa_on", True):
+            return
+        try:
+            if on:
+                self.sd._initialize()
+                log.info("PCM: PortAudio restarted after native DSD")
+            else:
+                self.sd._terminate()
+                log.info("native DSD: PortAudio paused")
+            self._pa_on = on
+        except Exception as e:
+            log.warning("PortAudio %s failed: %s", "restart" if on else "pause", e)
+
     def start(self):
-        if self.stream:
-            self.stream.start()
+        audio().call(lambda: self.dsd.start() if self.dsd else (self.stream and self.stream.start()))
 
     def stop(self):
-        if self.stream:
-            self.stream.stop()
+        audio().call(lambda: self.dsd.stop() if self.dsd else (self.stream and self.stream.stop()))
 
     def close(self):
+        audio().call(self._close)
+
+    def _close(self):
+        if self.dsd:
+            self.dsd.close()
+            self.dsd = None
+            self._portaudio(True)       # PortAudio is only paused while native DSD is open
         if self.stream:
             try:
                 self.stream.close()
@@ -151,10 +351,21 @@ class NullOutput(Output):
     def list_devices():
         return [{"id": "null", "name": "Null output (test)", "api": "null", "channels": 8}]
 
+    def supported_rates(self):
+        test = os.environ.get("TONEARM_TEST_RATES")   # e.g. "44100,96000,352800" to simulate a DAC
+        return [int(x) for x in test.split(",")] if test else None
+
+    def supported_dsd_rates(self):
+        test = os.environ.get("TONEARM_TEST_DSD_RATES")   # e.g. "2822400,11289600,22579200"
+        return [int(x) for x in test.split(",")] if test else None
+
     def open(self, fmt, pull):
         self.close()
         self.fmt, self.pull = fmt, pull
-        self.dtype = "int16" if fmt["sample_fmt"] == "s16le" and fmt["kind"] == "pcm" else "int32"
+        if fmt["kind"] == "dsd":
+            self.dtype = "dsd8"
+        else:
+            self.dtype = "int16" if fmt["sample_fmt"] == "s16le" and fmt["kind"] == "pcm" else "int32"
         self.closed = False
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -162,12 +373,19 @@ class NullOutput(Output):
 
     def _run(self):
         period = 1024
-        width = 2 if self.dtype == "int16" else 4
+        width = DEV_WIDTH[self.dtype]
+        if self.dtype == "dsd8":
+            period = 8192
         buf = bytearray(period * self.fmt["channels"] * width)
+        sink = os.environ.get("TONEARM_TEST_SINK")      # test: record what the "DAC" received
+        self.sink = open(sink, "ab") if sink else None
         t_next = time.monotonic()
         while not self.closed:
             if self.running:
                 self.pull(memoryview(buf), period)
+                if self.sink is not None:
+                    self.sink.write(buf)
+                    self.sink.flush()
                 t_next += period / self.fmt["rate"]
                 time.sleep(max(0, t_next - time.monotonic()))
             else:
@@ -212,6 +430,7 @@ class Player:
         self._partial = b""
         self.started = False
         self.idle_since = None
+        self.failed: set = set()        # (session, seg) the device refused; their audio is skipped
 
     def _start(self):
         if not self.started and not self.paused:
@@ -240,6 +459,8 @@ class Player:
     def flush(self, session):
         with self.lock:
             self.session = session
+            self.failed.clear()
+            self.error = None
             self.items.clear()
             self.playing_seg = None
             self.seg_frames = 0
@@ -251,10 +472,10 @@ class Player:
 
     def add(self, session, seg, fmt, data):
         with self.lock:
-            if session != self.session:
+            if session != self.session or (session, seg) in self.failed:
                 return
             self.items.append((seg, fmt, data))
-            self.buffered += len(data) / (fmt["rate"] * fmt["channels"] * (2 if fmt["sample_fmt"] == "s16le" else 4))
+            self.buffered += len(data) / (fmt["rate"] * fmt["channels"] * WIDTH[fmt["sample_fmt"]])
         if self.cur_fmt is None or (not self._fmt_eq(self.cur_fmt, fmt) and self._draining_to(fmt)):
             self.need_reopen.set()
 
@@ -297,17 +518,18 @@ class Player:
         except Exception as e:
             self.error = str(e)
             self.state = "format_error"
-            log.error("%s", e)
-            with self.lock:   # drop the unplayable segment
-                seg = self.items[0][0]
+            with self.lock:   # drop the unplayable segment, and anything more that arrives for it
+                seg = self.items[0][0] if self.items else None
+                self.failed.add((self.session, seg))
                 while self.items and self.items[0][0] == seg:
                     self.items.popleft()
+            log.error("%s", e)
 
     def _convert(self, data: bytes, fmt) -> bytes:
         """Repack into the device container. Only zero-padding: samples unchanged."""
         src16 = fmt["sample_fmt"] == "s16le"
         dt = self.dev_dtype
-        if src16 and dt == "int16":
+        if dt == "dsd8" or (src16 and dt == "int16"):
             return data
         if src16:
             s = np.frombuffer(data, "<i2").astype("<i4") << 16
@@ -320,6 +542,8 @@ class Player:
 
     def _silence(self, nbytes: int) -> bytes:
         fmt = self.cur_fmt
+        if fmt and fmt["kind"] == "dsd":
+            return bytes([DOP_SILENCE]) * nbytes     # DSD idle pattern: silent, no clicks
         if fmt and fmt["kind"] == "dop":
             width = {"int32": 4, "int24": 3}.get(self.dev_dtype, 4)
             frames = nbytes // (width * fmt["channels"])
@@ -337,13 +561,13 @@ class Player:
         written = 0
         fmt = self.cur_fmt
         with self.lock:
-            out_width = {"int16": 2, "int24": 3, "int32": 4}[self.dev_dtype or "int32"]
+            out_width = DEV_WIDTH[self.dev_dtype or "int32"]
             frame_out = out_width * (fmt["channels"] if fmt else 2)
             while written < need and self.items:
                 seg, ifmt, data = self.items[0]
                 if not self._fmt_eq(ifmt, fmt):
                     break   # next segment needs a device reopen
-                in_frame = ifmt["channels"] * (2 if ifmt["sample_fmt"] == "s16le" else 4)
+                in_frame = ifmt["channels"] * WIDTH[ifmt["sample_fmt"]]
                 take_frames = min((need - written) // frame_out, len(data) // in_frame)
                 if take_frames <= 0:
                     break
@@ -384,6 +608,57 @@ class Player:
 
 
 # ---------------------------------------------------------------- network
+DISCOVERY_PORT = 8687
+
+
+def no_proxy(websockets) -> dict:
+    """The server is on the home network: never route the player through a web
+    proxy set on this computer (websockets 15+ follows the system's proxy
+    settings, and a proxy turns a working LAN connection into 'HTTP 403')."""
+    import inspect
+    try:
+        return {"proxy": None} if "proxy" in inspect.signature(websockets.connect.__init__).parameters else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def discover_server(timeout: float = 1.5) -> str | None:
+    """Find a Tonearm server: ask this computer first, then broadcast on the LAN."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.settimeout(timeout)
+    try:
+        for target in ("127.0.0.1", "255.255.255.255"):
+            try:
+                s.sendto(b"TONEARM?", (target, DISCOVERY_PORT))
+            except OSError:
+                continue
+        while True:
+            try:
+                data, addr = s.recvfrom(2048)
+            except socket.timeout:
+                return None
+            try:
+                info = json.loads(data)
+            except ValueError:
+                continue
+            if info.get("tonearm"):
+                host = "127.0.0.1" if addr[0].startswith("127.") else addr[0]
+                log.info("found Tonearm on %s (%s)", info.get("name"), host)
+                return f"{host}:{info.get('port', 8686)}"
+    finally:
+        s.close()
+
+
+def caps(player, device) -> dict:
+    """What the chosen device accepts. DSD probing briefly switches the ASIO driver's
+    mode, so it only runs while the device is closed; otherwise the last answer is reused."""
+    out = player.output
+    known = getattr(out, "_dsd_rates", None)
+    dsd_rates = out.supported_dsd_rates() if player.cur_fmt is None or known != "unknown" else None
+    return {"type": "caps", "device": device, "rates": out.supported_rates(), "dsd_rates": dsd_rates}
+
+
 async def run(args):
     import websockets
 
@@ -392,19 +667,25 @@ async def run(args):
     cfg["agent_id"] = agent_id
     if args.server:
         cfg["server"] = args.server
-    if not cfg.get("server"):
-        print("Use --server HOST:PORT (e.g. --server 192.168.1.20:8686) the first time.")
-        return
     backend = NullOutput if args.null else SoundDeviceOutput
     devices = backend.list_devices()
     device = args.device or cfg.get("device")
+    # device numbers change when drivers are added (or ASIO is enabled): prefer the saved name
+    if not args.device and cfg.get("device_name"):
+        by_name = [d for d in devices if d["name"] == cfg["device_name"]]
+        device = by_name[0]["id"] if by_name else None
     if device and not any(d["id"] == device for d in devices):
         match = [d for d in devices if device.lower() in d["name"].lower()]
         device = match[0]["id"] if match else None
     if not device:
-        prefer = [d for d in devices if "WASAPI" in d.get("api", "")] or devices
-        device = prefer[0]["id"] if prefer else None
+        # nothing chosen yet: start on Windows' own default output; switch to the
+        # DAC from the zone menu in the web app
+        device = backend.default_device() if hasattr(backend, "default_device") else None
+        if not device:
+            prefer = [d for d in devices if "WASAPI" in d.get("api", "")] or devices
+            device = prefer[0]["id"] if prefer else None
     cfg["device"] = device
+    cfg["device_name"] = next((d["name"] for d in devices if d["id"] == device), None)
     save_config(cfg)
     name = args.name or cfg.get("name") or socket.gethostname()
 
@@ -421,13 +702,29 @@ async def run(args):
                 log.exception("device error")
     threading.Thread(target=device_loop, daemon=True).start()
 
-    url = f"ws://{cfg['server']}/ws/agent"
+    lost_since = None
+    connected_once = False
     while True:
+        if args.follow_server and connected_once and lost_since and time.monotonic() - lost_since > 15:
+            log.info("Tonearm server stopped; exiting")
+            return
+        server = args.server or cfg.get("server") if not args.discover else None
+        if not server:
+            server = await asyncio.to_thread(discover_server)
+            if not server:
+                log.info("looking for a Tonearm server on the network...")
+                await asyncio.sleep(3)
+                continue
+        url = f"ws://{server}/ws/agent"
+        cfg["server"] = server
         try:
-            async with websockets.connect(url, max_size=None, ping_interval=20) as ws:
-                log.info("connected to %s as '%s'", cfg["server"], name)
+            async with websockets.connect(url, max_size=None, ping_interval=20, open_timeout=5, **no_proxy(websockets)) as ws:
+                save_config(cfg)
+                connected_once, lost_since = True, None
+                log.info("connected to %s as '%s'", server, name)
                 await ws.send(json.dumps({"type": "hello", "agent_id": agent_id, "name": name,
                                           "version": VERSION, "devices": devices, "device": device}))
+                await ws.send(json.dumps(await asyncio.to_thread(caps, player, device)))
                 cur = {"session": 0, "seg": None, "fmt": None}
 
                 async def reporter():
@@ -458,21 +755,29 @@ async def run(args):
                         elif t == "select_device":
                             device = m["device"]
                             cfg["device"] = device
+                            cfg["device_name"] = next((d["name"] for d in devices if d["id"] == device), None)
                             save_config(cfg)
                             player.close_device()
                             player.output = NullOutput() if args.null else SoundDeviceOutput(device)
                             await ws.send(json.dumps({"type": "devices", "devices": devices, "device": device}))
+                            await ws.send(json.dumps(await asyncio.to_thread(caps, player, device)))
                 finally:
                     rep.cancel()
         except Exception as e:
-            log.warning("connection lost (%s); retrying in 3 s", e)
+            log.warning("can't reach Tonearm at %s (%s); retrying", server, e)
+            lost_since = lost_since or time.monotonic()
             player.flush(-1)
+            if not args.server:
+                cfg.pop("server", None)   # look the server up again, it may have moved
             await asyncio.sleep(3)
 
 
 def main():
     ap = argparse.ArgumentParser(description="Tonearm Agent - bit-perfect endpoint")
-    ap.add_argument("--server", help="Tonearm Core address, HOST:PORT")
+    ap.add_argument("--server", help="Tonearm Core address, HOST:PORT (found automatically if left out)")
+    ap.add_argument("--discover", action="store_true", help="ignore the saved server and look it up on the network")
+    ap.add_argument("--follow-server", action="store_true",
+                    help="exit when the server goes away (used when started alongside it)")
     ap.add_argument("--device", help="output device id or part of its name")
     ap.add_argument("--name", help="zone name shown in Tonearm")
     ap.add_argument("--list", action="store_true", help="list output devices and exit")

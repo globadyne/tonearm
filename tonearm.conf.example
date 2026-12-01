@@ -1,7 +1,7 @@
-# Tonearm settings. Copy to tonearm.conf (the launchers do this on first run) and edit.
+# Tonearm settings. Most are set in the app; edit this file only for advanced options.
 # Environment variables override anything here.
 
-# Music folders. Separate several with |  e.g.  D:\Music|E:\Vinyl Rips   or   /Volumes/Music|/Volumes/Archive
+# Music folders are normally chosen in the app (it writes this line). Separate several with |
 TONEARM_MUSIC=
 
 # Where the database and artwork cache live (put this on an SSD). Empty = per-OS default:

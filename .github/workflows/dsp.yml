@@ -1,0 +1,73 @@
+# Builds Tonearm's upsampling engine (tonearm-dsp) for Windows, macOS and Linux
+# and commits the programs to dsp/bin on the same branch, so a download of the
+# repo (or a git pull) has a ready engine for every computer. Also published as
+# the "dsp-latest" release.
+name: Upsampling engine
+
+on:
+  push:
+    paths: ["dsp/**", ".github/workflows/dsp.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, file: tonearm-dsp.exe, asset: tonearm-dsp-windows-x64.exe }
+          - { os: macos-latest, target: aarch64-apple-darwin, file: tonearm-dsp, asset: tonearm-dsp-macos-arm64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, file: tonearm-dsp, asset: tonearm-dsp-macos-x64 }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, file: tonearm-dsp, asset: tonearm-dsp-linux-x64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, file: tonearm-dsp, asset: tonearm-dsp-linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        working-directory: dsp
+        shell: bash
+        run: |
+          cargo build --release --target ${{ matrix.target }}
+          mkdir -p ../out
+          cp target/${{ matrix.target }}/release/${{ matrix.file }} ../out/${{ matrix.asset }}
+      - name: Self-test
+        shell: bash
+        run: out/${{ matrix.asset }} --list
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: out/${{ matrix.asset }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Commit the engines to dsp/bin
+        run: |
+          mkdir -p dsp/bin
+          cp out/* dsp/bin/
+          chmod +x dsp/bin/*
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dsp/bin
+          git diff --cached --quiet || git commit -m "Prebuilt upsampling engines from ${GITHUB_SHA::7}"
+          git push
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: dsp-latest
+          name: Upsampling engine (latest build)
+          body: |
+            tonearm-dsp, Tonearm's PCM-to-DSD upsampler. Built from ${{ github.sha }}.
+            Tonearm downloads the right file by itself; there's nothing to install by hand.
+          prerelease: true
+          files: out/*

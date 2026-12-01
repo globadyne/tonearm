@@ -6,3 +6,4 @@ numpy>=1.26
 aiohttp>=3.9
 pyatv>=0.14
 imageio-ffmpeg>=0.5   # bundled ffmpeg for Windows/macOS if none is installed
+zeroconf>=0.130

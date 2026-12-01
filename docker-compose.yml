@@ -1,6 +1,6 @@
 services:
   tonearm:
-    build: .
+    image: ghcr.io/globadyne/tonearm:latest   # or: build: .
     container_name: tonearm
     restart: unless-stopped
     # Host networking is required: DLNA discovery (SSDP) and AirPlay discovery

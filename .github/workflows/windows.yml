@@ -1,0 +1,72 @@
+# Builds the Windows app: Tonearm.exe with a tray icon (no console windows),
+# packaged as TonearmSetup.exe, and published as the "windows-latest" release.
+name: Windows app
+
+on:
+  push:
+    paths: ["server/**", "agent/**", "desktop/**", "dsp/bin/**", "player/bin/**", "requirements.txt", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      TONEARM_VERSION: 1.0.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r agent/requirements.txt -r desktop/requirements.txt
+      - name: Build Tonearm.exe
+        working-directory: desktop
+        run: pyinstaller --noconfirm tonearm.spec
+      - name: Smoke test (server, upsampler, player)
+        shell: pwsh
+        run: |
+          $env:TONEARM_MUSIC = "$env:RUNNER_TEMP\music"; New-Item -ItemType Directory -Force $env:TONEARM_MUSIC | Out-Null
+          $env:TONEARM_DATA = "$env:RUNNER_TEMP\data"
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\local"
+          $p = Start-Process desktop\dist\Tonearm\Tonearm.exe -ArgumentList "--server" -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            try { $info = Invoke-RestMethod http://127.0.0.1:8686/api/info; if ($info.tonearm) { $ok = $true; break } } catch { Start-Sleep 1 }
+          }
+          if (-not $ok) { Get-Content "$env:LOCALAPPDATA\Tonearm\logs\server.log" -ErrorAction SilentlyContinue; throw "server didn't start" }
+          $dsp = Invoke-RestMethod http://127.0.0.1:8686/api/dsp
+          if (-not $dsp.available) { throw "upsampling engine missing from the package" }
+          Invoke-WebRequest http://127.0.0.1:8686/ -UseBasicParsing | Out-Null
+          Stop-Process $p
+          $q = Start-Process desktop\dist\Tonearm\Tonearm.exe -ArgumentList "--player","--list" -PassThru -Wait
+          Get-Content "$env:LOCALAPPDATA\Tonearm\logs\player.log"
+          if ($q.ExitCode -ne 0) { throw "player failed" }
+          $w = Start-Process desktop\dist\Tonearm\Tonearm.exe -ArgumentList "--check-window" -PassThru -Wait
+          if ($w.ExitCode -ne 0) { throw "window (WebView2) support missing from the package" }
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" desktop\installer.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TonearmSetup
+          path: out/TonearmSetup.exe
+      - name: Publish as the latest Windows release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows-latest
+          name: Tonearm for Windows (latest build)
+          body: |
+            Built from ${{ github.sha }} on ${{ github.ref_name }}.
+            Download TonearmSetup.exe and run it. No Python or command prompt needed:
+            Tonearm opens in its own window and keeps running from the tray icon.
+          prerelease: true
+          files: out/TonearmSetup.exe

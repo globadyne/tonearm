@@ -1,0 +1,10 @@
+44.1k -> DSD64  poly-sinc-lp       sdm5  | tone   -6.0 dB(SACD) noise 20k  -111.4  20-50k   -55.5  50-100k   -21.2  THD  -124.2 dB |  6.20x real time | resets 0 | 1.500s out
+44.1k -> DSD64  poly-sinc-lp       sdm7  | tone   -6.0 dB(SACD) noise 20k  -122.3  20-50k   -42.3  50-100k   -13.8  THD  -132.5 dB |  5.98x real time | resets 0 | 1.500s out
+44.1k -> DSD64  poly-sinc-lp       sdm7w | tone   -6.0 dB(SACD) noise 20k  -104.1  20-50k   -45.9  50-100k   -14.8  THD  -113.2 dB |  6.05x real time | resets 0 | 1.500s out
+44.1k -> DSD256 poly-sinc-lp       sdm5  | tone   -6.0 dB(SACD) noise 20k  -152.2  20-50k  -129.6  50-100k   -87.9  THD  -166.1 dB |  2.83x real time | resets 0 | 1.500s out
+44.1k -> DSD256 poly-sinc-lp       sdm7  | tone   -6.0 dB(SACD) noise 20k  -172.2  20-50k  -143.6  50-100k   -87.0  THD  -184.7 dB |  2.75x real time | resets 0 | 1.500s out
+44.1k -> DSD256 poly-sinc-lp       sdm7w | tone   -6.0 dB(SACD) noise 20k  -134.4  20-50k  -133.1  50-100k   -98.7  THD  -146.8 dB |  2.74x real time | resets 0 | 1.500s out
+44.1k -> DSD512 poly-sinc-lp       sdm5  | tone   -6.0 dB(SACD) noise 20k  -171.2  20-50k  -171.8  50-100k  -122.4  THD  -191.0 dB |  1.53x real time | resets 0 | 1.500s out
+44.1k -> DSD512 poly-sinc-lp       sdm7  | tone   -6.0 dB(SACD) noise 20k  -173.6  20-50k  -203.6  50-100k  -133.8  THD  -215.7 dB |  1.55x real time | resets 0 | 1.500s out
+44.1k -> DSD512 poly-sinc-lp       sdm7w | tone   -6.0 dB(SACD) noise 20k  -166.1  20-50k  -165.7  50-100k  -159.4  THD  -178.6 dB |  1.50x real time | resets 0 | 1.500s out
+96k -> DSD256 poly-sinc-lp       sdm7w | tone   -6.0 dB(SACD) noise 20k  -134.6  20-50k  -133.0  50-100k   -98.5  THD  -147.0 dB |  2.73x real time | resets 0 | 1.500s out

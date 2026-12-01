@@ -1,0 +1,12 @@
+sdm5   DSD64   band  22.1k  noise 0-20k  -120.0 dB  0-band  -118.6 dB
+sdm5   DSD128  band  30.0k  noise 0-20k  -140.9 dB  0-band  -137.0 dB
+sdm5   DSD256  band  40.0k  noise 0-20k  -160.8 dB  0-band  -156.3 dB
+sdm5   DSD512  band  50.0k  noise 0-20k  -183.8 dB  0-band  -178.8 dB
+sdm7   DSD64   band  22.1k  noise 0-20k  -129.4 dB  0-band  -128.3 dB
+sdm7   DSD128  band  30.0k  noise 0-20k  -156.2 dB  0-band  -153.3 dB
+sdm7   DSD256  band  40.0k  noise 0-20k  -185.0 dB  0-band  -179.6 dB
+sdm7   DSD512  band  50.0k  noise 0-20k  -216.0 dB  0-band  -210.2 dB
+sdm7w  DSD64   band  30.0k  noise 0-20k  -111.3 dB  0-band  -108.3 dB
+sdm7w  DSD128  band  50.0k  noise 0-20k  -125.9 dB  0-band  -120.1 dB
+sdm7w  DSD256  band  80.0k  noise 0-20k  -141.9 dB  0-band  -134.6 dB
+sdm7w  DSD512  band 100.0k  noise 0-20k  -174.2 dB  0-band  -165.1 dB

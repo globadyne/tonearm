@@ -5,14 +5,22 @@ AirPlay carries at most 16-bit/44.1 kHz, so every track is converted to that
 is sent as ONE continuous WAV stream: tracks are joined sample-to-sample on
 our side, and the Apple TV never sees a track boundary.
 
+Passwords and pairing: a speaker set to "Require password" gets its password
+from DATA_DIR/airplay.json (entered once in Settings, kept on the server, never
+sent back to the app). An Apple TV or HomePod that shows a code on screen is
+paired once (Tonearm asks for the code) and the pairing is kept there too.
+
 Limits worth knowing: the Apple TV's on-screen metadata is set once per
 stream (we show the album), and pause/seek restart the stream (~1-2 s).
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import struct
+import threading
 import time
 
 from ..stream import Program
@@ -23,6 +31,66 @@ log = logging.getLogger("tonearm.airplay")
 LATENCY = 2.0          # seconds between feeding audio and hearing it (AirPlay buffer)
 AHEAD = 6.0            # how far ahead of playback we decode
 BYTES_PER_SEC = 44100 * 4
+
+
+# ---------------- saved passwords and pairings ----------------
+_lock = threading.Lock()
+
+
+def _auth_path():
+    from .. import config
+    return config.DATA_DIR / "airplay.json"
+
+
+def load_auth(identifier: str) -> dict:
+    with _lock:
+        try:
+            return json.loads(_auth_path().read_text()).get(identifier, {})
+        except Exception:
+            return {}
+
+
+def save_auth(identifier: str, **fields):
+    """Set (or, with None, remove) password / credentials for one device."""
+    with _lock:
+        p = _auth_path()
+        try:
+            data = json.loads(p.read_text())
+        except Exception:
+            data = {}
+        cur = data.get(identifier, {})
+        for k, v in fields.items():
+            if v is None:
+                cur.pop(k, None)
+            else:
+                cur[k] = v
+        if cur:
+            data[identifier] = cur
+        else:
+            data.pop(identifier, None)
+        p.write_text(json.dumps(data, indent=1))
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+
+
+def _auth_problem(e: Exception) -> str | None:
+    """'password' or 'pin' if a stream failed for want of one."""
+    try:
+        from pyatv import exceptions as ex
+        if isinstance(e, (ex.NoCredentialsError, ex.InvalidCredentialsError)):
+            return "pin"
+        if isinstance(e, ex.AuthenticationError):
+            return "password"
+    except ImportError:
+        pass
+    t = str(e).lower()
+    if "credential" in t or "pair" in t or "470" in t:
+        return "pin"
+    if "password" in t or "401" in t or "403" in t or "auth" in t:
+        return "password"
+    return None
 
 
 def wav_header() -> bytes:
@@ -50,6 +118,113 @@ class AirPlayZone(Zone):
         self.volume = 50   # AirPlay can't report volume until connected; assume mid
         self.details = {"model": str(getattr(conf.device_info, "model_str", "") or ""),
                         "max": "16/44.1"}
+        self.needs = None          # "password" | "pin" after a refused stream
+        self._pairing = None       # pyatv pairing handler while a code is being entered
+        self._apply_auth()
+
+    # ----- passwords and pairing -----
+    def _services(self):
+        from pyatv.const import Protocol
+        return [sv for sv in (self.conf.get_service(Protocol.RAOP), self.conf.get_service(Protocol.AirPlay)) if sv]
+
+    def _apply_auth(self):
+        a = load_auth(self.conf.identifier)
+        try:
+            from pyatv.const import Protocol
+            for sv in self._services():
+                sv.password = a.get("password")
+                sv.credentials = a.get("credentials", {}).get(sv.protocol.name)
+        except ImportError:
+            pass
+
+    def airplay_info(self) -> dict:
+        a = load_auth(self.conf.identifier)
+        need_pw, pairing = False, "NotNeeded"
+        try:
+            for sv in self._services():
+                need_pw = need_pw or bool(sv.requires_password)
+                if sv.pairing.name in ("Mandatory", "Optional") and pairing != "Mandatory":
+                    pairing = sv.pairing.name
+        except Exception:
+            pass
+        return {"needs_password": need_pw, "has_password": bool(a.get("password")),
+                "pairing": pairing, "paired": bool(a.get("credentials")),
+                "pairing_in_progress": self._pairing is not None, "prompt": self.needs}
+
+    def to_dict(self) -> dict:
+        d = super().to_dict()
+        d["airplay"] = self.airplay_info()
+        return d
+
+    async def set_password(self, password: str | None):
+        save_auth(self.conf.identifier, password=(password or None))
+        self._apply_auth()
+        if self.needs == "password":
+            self.needs, self.error = None, None
+        await self._teardown()          # next play connects with it
+        self.notify()
+
+    async def forget_pairing(self):
+        save_auth(self.conf.identifier, credentials=None)
+        self._apply_auth()
+        await self._teardown()
+        self.notify()
+
+    def _pair_protocol(self):
+        from pyatv.const import Protocol
+        for sv in self._services():
+            if sv.pairing.name in ("Mandatory", "Optional"):
+                return sv.protocol
+        return Protocol.RAOP
+
+    async def pair_begin(self) -> dict:
+        """Ask the device to show a code (Apple TV, HomePod, 'Require code' speakers)."""
+        import pyatv
+        await self._teardown()
+        if self._pairing:
+            try:
+                await self._pairing.close()
+            except Exception:
+                pass
+        proto = self._pair_protocol()
+        self._pairing = await pyatv.pair(self.conf, proto, asyncio.get_running_loop(), name="Tonearm")
+        self._pairing_proto = proto
+        await self._pairing.begin()
+        self.notify()
+        return {"shows_code": bool(self._pairing.device_provides_pin)}
+
+    async def pair_finish(self, pin: str) -> bool:
+        h = self._pairing
+        if h is None:
+            raise RuntimeError("Start pairing first; the code shown on the device is only good for that attempt.")
+        try:
+            h.pin(int(str(pin).strip()))
+            await h.finish()
+            ok = bool(h.has_paired)
+            if ok:
+                a = load_auth(self.conf.identifier).get("credentials", {})
+                a[self._pairing_proto.name] = h.service.credentials
+                save_auth(self.conf.identifier, credentials=a)
+                self._apply_auth()
+                if self.needs == "pin":
+                    self.needs, self.error = None, None
+            return ok
+        finally:
+            self._pairing = None
+            try:
+                await h.close()
+            except Exception:
+                pass
+            self.notify()
+
+    async def pair_cancel(self):
+        h, self._pairing = self._pairing, None
+        if h:
+            try:
+                await h.close()
+            except Exception:
+                pass
+        self.notify()
 
     async def _ensure(self):
         if self.atv is None:
@@ -81,6 +256,7 @@ class AirPlayZone(Zone):
         self.index = index
         self.state = "buffering"
         self.error = None
+        self.needs = None
         self.set_position(position, playing=False)
         self.notify()
 
@@ -126,7 +302,20 @@ class AirPlayZone(Zone):
             raise
         except Exception as e:
             log.warning("%s: stream failed: %s", self.name, e)
-            self.error = str(e)
+            self.needs = _auth_problem(e)
+            if self.needs == "password":
+                self.error = (f"{self.name} asked for its AirPlay password" +
+                              (" and the saved one was refused." if load_auth(self.conf.identifier).get("password") else "."))
+            elif self.needs == "pin":
+                self.error = f"{self.name} needs to be paired: enter the code it shows."
+            else:
+                self.error = str(e)
+            if self.needs and self.atv is not None:
+                try:
+                    self.atv.close()
+                except Exception:
+                    pass
+                self.atv = None
         finally:
             if self.state != "paused":
                 self.state = "stopped"

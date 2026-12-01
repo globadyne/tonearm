@@ -15,8 +15,12 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 IN_DOCKER = Path("/.dockerenv").exists() or os.environ.get("TONEARM_DOCKER") == "1"
 
 
+CONF_PATH = Path(os.environ.get("TONEARM_CONF", APP_ROOT / "tonearm.conf"))
+_ENV_AT_START = set(os.environ)     # to tell real environment variables from tonearm.conf values
+
+
 def _load_conf():
-    conf = Path(os.environ.get("TONEARM_CONF", APP_ROOT / "tonearm.conf"))
+    conf = CONF_PATH
     if not conf.exists():
         return
     for line in conf.read_text(encoding="utf-8").splitlines():
@@ -53,6 +57,42 @@ def _paths(value: str) -> list[Path]:
 
 
 MUSIC_DIRS: list[Path] = _paths(os.environ.get("TONEARM_MUSIC", _default_music()))
+# where the music folders came from: "env" (e.g. Docker, not editable in the app),
+# "conf" (tonearm.conf, editable in the app) or "default" (not chosen yet)
+MUSIC_SOURCE = "env" if "TONEARM_MUSIC" in _ENV_AT_START else ("conf" if os.environ.get("TONEARM_MUSIC") else "default")
+
+
+def write_conf_value(key: str, value: str):
+    """Set KEY=value in tonearm.conf, creating it from the example if needed,
+    replacing an existing (or commented-out) line and keeping everything else."""
+    if CONF_PATH.exists():
+        lines = CONF_PATH.read_text(encoding="utf-8").splitlines()
+    elif (APP_ROOT / "tonearm.conf.example").exists():
+        lines = (APP_ROOT / "tonearm.conf.example").read_text(encoding="utf-8").splitlines()
+    else:
+        lines = []
+    out, done = [], False
+    for line in lines:
+        bare = line.lstrip("# ").strip()
+        if not done and bare.split("=", 1)[0].strip() == key and "=" in bare:
+            out.append(f"{key}={value}")
+            done = True
+        else:
+            out.append(line)
+    if not done:
+        out.append(f"{key}={value}")
+    CONF_PATH.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def set_music_dirs(dirs: list[str]):
+    """Change the music folders from the app: takes effect now and is saved."""
+    global MUSIC_DIRS, MUSIC_SOURCE
+    if MUSIC_SOURCE == "env":
+        raise PermissionError("music folders are set by the TONEARM_MUSIC environment variable")
+    MUSIC_DIRS = [Path(d) for d in dirs]
+    write_conf_value("TONEARM_MUSIC", "|".join(str(p) for p in MUSIC_DIRS))
+    os.environ["TONEARM_MUSIC"] = "|".join(str(p) for p in MUSIC_DIRS)
+    MUSIC_SOURCE = "conf"
 DATA_DIR = Path(os.environ.get("TONEARM_DATA", str(_default_data()))).expanduser()
 HTTP_PORT = int(os.environ.get("TONEARM_PORT", "8686"))
 # Address endpoints use to reach this server. Auto-detected if empty.

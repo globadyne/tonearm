@@ -13,6 +13,7 @@ never written to the music files.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import logging
@@ -27,6 +28,20 @@ from pathlib import Path
 import mutagen
 import numpy as np
 from PIL import Image
+
+# Artwork comes from the user's own folders, and archival scans can be huge
+# (600 dpi sleeve scans exceed 100 megapixels). Allow up to 400 MP instead of
+# Pillow's default ~89 MP, which warns and then refuses at twice that.
+Image.MAX_IMAGE_PIXELS = 400_000_000
+
+
+def open_scaled(data: bytes, max_side: int) -> "Image.Image":
+    """Open an image for resizing. JPEGs are decoded at a reduced scale directly
+    (much faster and lighter on memory for huge scans)."""
+    img = Image.open(io.BytesIO(data))
+    if img.format == "JPEG":
+        img.draft("RGB", (max_side, max_side))
+    return img.convert("RGB")
 
 from . import config
 
@@ -55,7 +70,8 @@ CREATE TABLE IF NOT EXISTS albums (
     country TEXT, edition TEXT, mb_album_id TEXT, folder TEXT, folders TEXT,
     has_art INTEGER DEFAULT 0, art_key TEXT, added REAL, best_format TEXT,
     track_count INTEGER, duration REAL, dr INTEGER,
-    source_media TEXT, mastered_by TEXT, sidecars INTEGER DEFAULT 0, art_v INTEGER DEFAULT 0
+    source_media TEXT, mastered_by TEXT, sidecars INTEGER DEFAULT 0, art_v INTEGER DEFAULT 0,
+    artist_key TEXT                 -- album artist with spelling differences removed (& / and / The)
 );
 CREATE TABLE IF NOT EXISTS art (
     album_id TEXT PRIMARY KEY,
@@ -71,6 +87,10 @@ CREATE TABLE IF NOT EXISTS analysis (
     lead_in REAL, tail REAL,        -- seconds of near-silence before/after the music
     tune_cents REAL, tune_conf REAL -- offset from A=440 and how confident that is
 );
+CREATE TABLE IF NOT EXISTS plays (
+    track_id INTEGER, album_id TEXT, zone TEXT, at REAL
+);
+CREATE INDEX IF NOT EXISTS plays_at ON plays(at);
 CREATE TABLE IF NOT EXISTS curation (
     album_id TEXT PRIMARY KEY,
     data TEXT,                      -- JSON provenance record, see CURATION_FIELDS
@@ -88,26 +108,35 @@ _EDITION_WORDS = (
     r"mono|stereo|mix|sacd|sa-cd|dsd\d*|hdcd|shm|blu-?spec|mfsl|mofi|"
     r"original master|half[- ]speed|vinyl|lp|rip|cd|hi-?res|24[ -/]?bit|"
     r"\d{2,3}[ -/]\d{2,3}(\.\d)?|\d{2}bit|khz|flac|japan(ese)?|import|bonus|"
-    r"special|collector'?s|limited|legacy|super|definitive|complete"
+    r"special|collector'?s|limited|legacy|super|definitive|complete|"
+    r"mm ?\d\d|music matters|tone ?poet|classic vinyl|rvg|analogue productions|"
+    r"xrcd\d*|uhqcd|k2(hd)?|esoteric|audiophile|\d\d ?rpm"
 )
 _BRACKETED = re.compile(r"[\(\[\{]([^\)\]\}]*)[\)\]\}]")
+# Short all-caps codes in brackets are how collectors have long marked variants:
+# (MM33), [DCC], (OJC), (UHQR), (AP 45), (2xHD), [JP], (MFSL UDCD 550)
+_VARIANT_CODE = re.compile(r"(?=[^a-z]*[A-Z0-9])[A-Z0-9][A-Z0-9 .+&/#_\-]{0,17}|\d+x[A-Za-z]{2,4}")
+_ROMAN = re.compile(r"[IVXLC]+")
 _EDITION_RE = re.compile(_EDITION_WORDS, re.I)
 
 
+@functools.lru_cache(maxsize=500_000)
 def _norm(s: str) -> str:
     s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode()
-    s = s.lower().replace("&", "and")
+    s = s.lower().replace("&", " and ").replace("+", " and ")
     s = re.sub(r"^the\s+", "", s)
     return re.sub(r"[^a-z0-9]+", "", s)
 
 
+@functools.lru_cache(maxsize=500_000)
 def split_edition(title: str) -> tuple[str, str | None]:
     """'Kind of Blue (2008 Remaster) [24-96]' -> ('Kind of Blue', '2008 Remaster · 24-96')."""
     editions = []
 
     def repl(m):
         inner = m.group(1).strip()
-        if _EDITION_RE.search(inner) or re.fullmatch(r"\d{4}", inner):
+        if _EDITION_RE.search(inner) or re.fullmatch(r"\d{4}", inner) or \
+                (_VARIANT_CODE.fullmatch(inner) and not _ROMAN.fullmatch(inner)):
             editions.append(inner)
             return ""
         return m.group(0)
@@ -120,6 +149,29 @@ def split_edition(title: str) -> tuple[str, str | None]:
         base = base[: m.start()]
     base = re.sub(r"\s{2,}", " ", base).strip(" -–")
     return (base or title), (", ".join(editions) or None)
+
+
+_TAKE = re.compile(r"\b(alt(ernate)?|take|version|mono|stereo|live|edit|mix|demo|instrumental|bonus)\b", re.I)
+
+
+def work_title(versions: list[dict]) -> str:
+    """The name to show for a work whose versions are titled differently. A
+    self-titled reissue ('Art Blakey and the Jazz Messengers') loses to the name
+    the album is known by ('Moanin''); otherwise the most common title wins."""
+    from collections import Counter
+    titles = [(split_edition(v["title"])[0], v.get("album_artist") or "") for v in versions]
+    named = [t for t, a in titles if _norm(t) != _norm(a)] or [t for t, _ in titles]
+    return Counter(named).most_common(1)[0][0] if named else ""
+
+
+@functools.lru_cache(maxsize=500_000)
+def _song_key(title: str) -> str | None:
+    """A track title for tracklist matching. Remaster notes are dropped; alternate
+    takes and other distinct recordings are kept apart from the master take."""
+    base, ed = split_edition(title or "")
+    if ed and _TAKE.search(ed):
+        return None          # 'Moanin' (Alternate Take)': a bonus, not part of the tracklist
+    return _norm(base) or None
 
 
 # ---------------- provenance detection ----------------
@@ -150,6 +202,40 @@ TRANSFER_LABELS = [
     (re.compile(r"\bHDTT\b|high definition tape transfers", re.I), "Reel-to-reel"),
     (re.compile(r"\btape project\b", re.I), "Reel-to-reel"),
 ]
+
+
+# Audiophile reissue series: (pattern, name shown as the edition, medium it implies).
+# A rip of a Music Matters 33 is a vinyl rip, whatever the files are.
+REISSUE_SERIES = [
+    (re.compile(r"\bmm ?33\b|music matters\D{0,8}33", re.I), "Music Matters 33", "Vinyl"),
+    (re.compile(r"\bmm ?45\b|music matters\D{0,8}45", re.I), "Music Matters 45", "Vinyl"),
+    (re.compile(r"\bmusic matters\b", re.I), "Music Matters", "Vinyl"),
+    (re.compile(r"\btone ?poet\b", re.I), "Tone Poet", "Vinyl"),
+    (re.compile(r"\bclassic vinyl\b|blue note 80\b", re.I), "Blue Note Classic Vinyl", "Vinyl"),
+    (re.compile(r"\bap ?45\b|analogue productions\D{0,6}45", re.I), "Analogue Productions 45", "Vinyl"),
+    (re.compile(r"\banalogue productions\b", re.I), "Analogue Productions", None),
+    (re.compile(r"\bmfsl\b|\bmofi\b|mobile fidelity", re.I), "Mobile Fidelity", None),
+    (re.compile(r"\brvg\b|rudy van gelder", re.I), "RVG Edition", None),
+    (re.compile(r"\bxrcd\d*\b", re.I), "XRCD", "CD"),
+    (re.compile(r"\besoteric\b", re.I), "Esoteric", "SACD"),
+    (re.compile(r"\buhqr\b", re.I), "UHQR", "Vinyl"),
+    (re.compile(r"\bdcc\b|dcc compact classics", re.I), "DCC Compact Classics", None),
+    (re.compile(r"\bojc\b|original jazz classics", re.I), "Original Jazz Classics", None),
+    (re.compile(r"\baudio fidelity\b", re.I), "Audio Fidelity", None),
+    (re.compile(r"\bspeakers corner\b", re.I), "Speakers Corner", "Vinyl"),
+    (re.compile(r"\bpure pleasure\b", re.I), "Pure Pleasure", "Vinyl"),
+    (re.compile(r"\bacoustic sounds\b", re.I), "Acoustic Sounds Series", "Vinyl"),
+    (re.compile(r"\b(org|original recordings group)\b", re.I), "Original Recordings Group", "Vinyl"),
+    (re.compile(r"\bimpex\b", re.I), "Impex", None),
+    (re.compile(r"\b2xhd\b", re.I), "2xHD", None),
+]
+
+
+def reissue_series(texts: list[str]) -> tuple[str, str | None] | None:
+    for rx, name, medium in REISSUE_SERIES:
+        if any(rx.search(t or "") for t in texts):
+            return name, medium
+    return None
 
 
 def label_media(texts: list[str]) -> str | None:
@@ -246,6 +332,15 @@ def work_key(album_artist: str, album: str, mb_rg_id: str | None) -> str:
         return "mb:" + mb_rg_id
     base, _ = split_edition(album)
     return hashlib.sha1(f"{_norm(album_artist)}|{_norm(base)}".encode()).hexdigest()[:16]
+
+
+@functools.lru_cache(maxsize=400_000)
+def _folder_str(path: str) -> str:
+    """album_folder() for a path string, without pathlib (the rebuild asks once per track)."""
+    folder = os.path.dirname(path)
+    if DISC_DIR.match(os.path.basename(folder)):
+        return os.path.dirname(folder)
+    return folder
 
 
 def album_folder(path: Path) -> Path:
@@ -495,7 +590,7 @@ def art_bytes(source: str) -> bytes | None:
 
 def save_art(album_id: str, data: bytes) -> bool:
     try:
-        img = Image.open(io.BytesIO(data)).convert("RGB")
+        img = open_scaled(data, 1200)
         big = img.copy()
         big.thumbnail((1200, 1200))
         big.save(config.ART_DIR / f"{album_id}.jpg", "JPEG", quality=90)
@@ -550,6 +645,7 @@ class Library:
         self._migrate()
         self.lock = threading.RLock()
         self._cmp_cache: dict = {}
+        self._built = False         # rebuild_albums has run in this process
         self.scan_state = {"running": False, "scanned": 0, "added": 0,
                            "removed": 0, "errors": 0, "last": None}
 
@@ -584,7 +680,9 @@ class Library:
         st = self.scan_state
         if st["running"]:
             return st
-        st.update(running=True, scanned=0, added=0, removed=0, errors=0)
+        st.update(running=True, scanned=0, added=0, removed=0, errors=0, pending=0,
+                  phase="finding", started=time.time(), read_started=None,
+                  expected=self.db.execute("SELECT COUNT(*) FROM tracks").fetchone()[0])
         full = full or self.needs_full_scan
         try:
             with self.lock:
@@ -614,6 +712,7 @@ class Library:
                         if full or known.get(sp) != (stat.st_mtime, stat.st_size):
                             todo.append((p, stat))
             st["pending"] = len(todo)
+            st["phase"], st["read_started"] = "reading", time.time()
 
             def read(item):
                 p, stat = item
@@ -640,6 +739,7 @@ class Library:
                         with self.lock:
                             self.db.commit()
                         batch = 0
+            st["phase"] = "organising"
             gone = [p for p in known if p not in seen
                     and not any(p.startswith(o.rstrip(os.sep) + os.sep) for o in offline)]
             with self.lock:
@@ -647,7 +747,8 @@ class Library:
                     chunk = gone[i:i + 500]
                     self.db.execute(f"DELETE FROM tracks WHERE path IN ({','.join('?' * len(chunk))})", chunk)
                 st["removed"] = len(gone)
-                self.rebuild_albums()
+                if gone or st["added"] or st["errors"] or self.needs_full_scan or not self._built:
+                    self.rebuild_albums()       # nothing changed: the albums are as they were
                 if self.needs_full_scan and not offline:
                     self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                     self.needs_full_scan = False
@@ -655,6 +756,7 @@ class Library:
             st["offline"] = offline
         finally:
             st["running"] = False
+            st["phase"] = None
             st["last"] = time.time()
         log.info("scan done: %s", {k: v for k, v in st.items() if k != "offline"})
         return st
@@ -682,6 +784,7 @@ class Library:
         rips of the same title stay separate versions.
         """
         db = self.db
+        self._built = True
         with self.lock:
             prev = {r["id"]: r["added"] for r in db.execute("SELECT id, added FROM albums")}
             rows = db.execute("SELECT t.*, a.dr adr FROM tracks t "
@@ -748,7 +851,7 @@ class Library:
                 best = max(ts, key=_format_rank)
                 mb_rg = _mode([t["mb_rg_id"] for t in ts])
                 _, title_edition = split_edition(first["album"])
-                folders = sorted({str(album_folder(Path(t["path"]))) for t in ts})
+                folders = sorted({_folder_str(t["path"]) for t in ts})
                 art_v = self._resolve_art(aid, folders, ts)
                 art_key = aid if art_v else None
                 drs = [t["adr"] for t in ts if t["adr"] is not None]
@@ -767,6 +870,12 @@ class Library:
                 label = _mode([t["label"] for t in ts])
                 media = detect_media([media_tag or "", edition or "", first["album"], *rel])
                 implied = label_media([label or "", edition or "", *rel])
+                series = reissue_series([edition or "", first["album"], label or "", *rel])
+                if series:
+                    # 'MM33' -> 'Music Matters 33', unless the tags already name it in full
+                    if not edition or series[0].lower() not in edition.lower():
+                        edition = series[0] if not edition or re.fullmatch(r"[\w ]{1,6}", edition) else f"{series[0]}, {edition}"
+                    implied = implied or series[1]
                 if implied and implied not in media:
                     media.insert(0, implied)
                 n_side = self._sidecar_count(aid, folders)
@@ -788,6 +897,10 @@ class Library:
                      round(sum(drs) / len(drs)) if drs else None,
                      " → ".join(media) if media else None,
                      _mode([t["mastered_by"] for t in ts]), n_side, art_v or 0))
+            # one artist across spellings: 'Art Blakey & The Jazz Messengers' = '... And The ...'
+            db.executemany("UPDATE albums SET artist_key=? WHERE id=?",
+                           [(_norm(r["album_artist"]) or "unknown", r["id"])
+                            for r in db.execute("SELECT id, album_artist FROM albums").fetchall()])
             self._apply_release_links()
             self._merge_works()
             db.commit()
@@ -810,57 +923,106 @@ class Library:
                     "orchestra", "ensemble", "group", "his", "her", "various", "artists", "unknown"}
 
     def _merge_works(self):
-        """Join versions credited or tagged differently into one work.
+        """Join versions credited, titled or tagged differently into one work.
 
-        Same title (edition text stripped) plus a shared distinctive artist name
-        ('Bill Evans Trio' / 'Evans - Peacock - Motian') makes one work. An untagged
-        copy may join a MusicBrainz release group, but two different release groups
-        are never merged: MusicBrainz says they are different works.
+        Two albums are the same work when they share a distinctive artist name
+        ('Bill Evans Trio' / 'Evans - Peacock - Motian') and either
+          - the same title once edition text is stripped, or
+          - essentially the same tracklist, which catches retitled reissues:
+            Blue Note 4003 'Art Blakey and the Jazz Messengers' is the album
+            everyone calls 'Moanin''.
+        An untagged copy may join a MusicBrainz release group, but two different
+        release groups (or Discogs masters) are never merged.
         """
         rows = self.db.execute("SELECT id, work_id, title, album_artist FROM albums").fetchall()
+        if len(rows) < 2:
+            return
+        tokens = {r["id"]: {w for w in re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKD", r["album_artist"] or "").lower())
+                            if len(w) >= 4 and w not in self._ARTIST_STOP} for r in rows}
+        parent = {r["work_id"]: r["work_id"] for r in rows}
+        ids = {r["work_id"]: ({r["work_id"]} if r["work_id"][:3] in ("mb:", "dm:") else set()) for r in rows}
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a, b):
+            if not tokens[a["id"]] & tokens[b["id"]]:
+                return
+            ra, rb = find(a["work_id"]), find(b["work_id"])
+            both = ids[ra] | ids[rb]
+            if ra == rb or any(len([i for i in both if i.startswith(ns)]) > 1 for ns in ("mb:", "dm:")):
+                return
+            rank = lambda x: (0 if x.startswith("mb:") else 1 if x.startswith("dm:") else 2, x)
+            keep, drop = (ra, rb) if rank(ra) <= rank(rb) else (rb, ra)   # keep the MusicBrainz id
+            parent[drop] = keep
+            ids[keep] |= ids[drop]
+
+        # 1. same title
         by_title: dict[str, list] = {}
         for r in rows:
             by_title.setdefault(_norm(split_edition(r["title"])[0]), []).append(r)
         for group in by_title.values():
-            if len({r["work_id"] for r in group}) < 2:
-                continue
-            tokens = {r["id"]: {w for w in re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKD", r["album_artist"] or "").lower())
-                                if len(w) >= 4 and w not in self._ARTIST_STOP} for r in group}
-            parent = {r["work_id"]: r["work_id"] for r in group}
-            # authoritative ids per namespace (mb: MusicBrainz, dm: Discogs master)
-            mb = {r["work_id"]: ({r["work_id"]} if r["work_id"][:3] in ("mb:", "dm:") else set()) for r in group}
-
-            def find(x):
-                while parent[x] != x:
-                    parent[x] = parent[parent[x]]
-                    x = parent[x]
-                return x
             for i, a in enumerate(group):
                 for b in group[i + 1:]:
-                    if not tokens[a["id"]] & tokens[b["id"]]:
-                        continue
-                    ra, rb = find(a["work_id"]), find(b["work_id"])
-                    ids = mb[ra] | mb[rb]
-                    if ra == rb or any(len([i for i in ids if i.startswith(ns)]) > 1 for ns in ("mb:", "dm:")):
-                        continue
-                    # keep the MusicBrainz id as the work id when there is one
-                    rank = lambda x: (0 if x.startswith("mb:") else 1 if x.startswith("dm:") else 2, x)
-                    keep, drop = (ra, rb) if rank(ra) <= rank(rb) else (rb, ra)
-                    parent[drop] = keep
-                    mb[keep] |= mb[drop]
-            for r in group:
-                root = find(r["work_id"])
-                if root != r["work_id"]:
-                    self.db.execute("UPDATE albums SET work_id=? WHERE id=?", (root, r["id"]))
+                    union(a, b)
+
+        # 2. same tracklist, compared within each distinctive artist name
+        songs: dict[str, set] = {}
+        for t in self.db.execute("SELECT album_id, title FROM tracks WHERE album_id IS NOT NULL"):
+            k = _song_key(t["title"])
+            if k:
+                songs.setdefault(t["album_id"], set()).add(k)
+        # candidate pairs share a song title; count how many (rare titles only:
+        # 'Intro' or 'Untitled' on hundreds of albums says nothing)
+        by_id = {r["id"]: r for r in rows}
+        by_song: dict[str, list] = {}
+        for aid, ks in songs.items():
+            if len(ks) >= 3 and aid in by_id:
+                for k in ks:
+                    by_song.setdefault(k, []).append(aid)
+        common: dict[tuple, int] = {}
+        for aids in by_song.values():
+            if 1 < len(aids) <= 60:
+                for i, x in enumerate(aids):
+                    for y in aids[i + 1:]:
+                        key = (x, y) if x < y else (y, x)
+                        common[key] = common.get(key, 0) + 1
+        for (x, y), n in common.items():
+            nx, ny = len(songs[x]), len(songs[y])
+            # most of the shorter list, and at least half of the longer (bonus tracks allowed)
+            if n >= 3 and n >= 0.8 * min(nx, ny) and n >= 0.5 * max(nx, ny):
+                union(by_id[x], by_id[y])
+
+        for r in rows:
+            root = find(r["work_id"])
+            if root != r["work_id"]:
+                self.db.execute("UPDATE albums SET work_id=? WHERE id=?", (root, r["id"]))
 
     # ---------- cover art ----------
-    @staticmethod
-    def _folder_sig(folders: list[str]) -> str:
+    _subdirs: dict = {}     # folder -> (its mtime, art subfolders that exist): saves stats on slow shares
+
+    @classmethod
+    def _folder_sig(cls, folders: list[str]) -> str:
         """Cheap change detector: a folder's mtime changes when files are added,
-        removed or renamed in it. One stat per folder instead of listing it."""
+        removed or renamed in it. One stat per folder (plus its Scans/Artwork/
+        Covers subfolders, only where they exist) instead of listing it; on a
+        network share or Unraid's array every avoided stat counts."""
         parts = []
         for f in folders:
-            for d in (f, os.path.join(f, "Scans"), os.path.join(f, "Artwork"), os.path.join(f, "Covers")):
+            try:
+                m = os.stat(f).st_mtime_ns
+            except OSError:
+                continue
+            parts.append(f"{f}:{m}")
+            known = cls._subdirs.get(f)
+            if known is None or known[0] != m:
+                # the folder changed (or first look): find which art subfolders exist
+                subs = [os.path.join(f, d) for d in ("Scans", "Artwork", "Covers") if os.path.isdir(os.path.join(f, d))]
+                cls._subdirs[f] = known = (m, subs)
+            for d in known[1]:
                 try:
                     parts.append(f"{d}:{os.stat(d).st_mtime_ns}")
                 except OSError:
@@ -985,7 +1147,7 @@ class Library:
         with self.lock:
             return [dict(r) for r in self.db.execute(sql, args)]
 
-    def _album_rows(self, where="", args=(), order="album_artist COLLATE NOCASE", limit=10000):
+    def _album_rows(self, where="", args=(), order="album_artist COLLATE NOCASE", limit=1_000_000):
         return self._q(f"""SELECT a.*, (SELECT COUNT(*) FROM albums b WHERE b.work_id=a.work_id) versions,
             c.preferred FROM albums a LEFT JOIN curation c ON c.album_id=a.id
             {where} ORDER BY {order} LIMIT ?""", (*args, limit))
@@ -1010,7 +1172,8 @@ class Library:
         }.get(sort, "a.album_artist COLLATE NOCASE")
         where, args = [], []
         if artist:
-            where.append("a.album_artist = ?")
+            where.append("(a.artist_key = ? OR a.album_artist = ?)")
+            args.append(artist)
             args.append(artist)
         if fmt == "dsd":
             where.append("a.best_format LIKE 'DS%'")
@@ -1031,6 +1194,44 @@ class Library:
             keep = set(id(v) for v in by_work.values())
             rows = [r for r in rows if id(r) in keep]
         return rows
+
+    # ---------- listening history ----------
+    def record_play(self, track: dict, zone: str):
+        with self.lock:
+            self.db.execute("INSERT INTO plays(track_id, album_id, zone, at) VALUES (?,?,?,?)",
+                            (track["id"], track.get("album_id"), zone, time.time()))
+            self.db.commit()
+
+    def recently_played(self, limit: int = 18):
+        """Albums by when you last listened, most recent first."""
+        ids = [r[0] for r in self.db.execute(
+            "SELECT album_id FROM plays WHERE album_id IS NOT NULL GROUP BY album_id "
+            "ORDER BY MAX(at) DESC LIMIT ?", (limit,))]
+        if not ids:
+            return []
+        rows = {r["id"]: r for r in self._album_rows(f"WHERE a.id IN ({','.join('?' * len(ids))})", ids)}
+        return [rows[i] for i in ids if i in rows]
+
+    def week_summary(self) -> dict:
+        """Counts for the home page synopsis: what arrived and what was played lately."""
+        week = time.time() - 7 * 86400
+        with self.lock:
+            added = self.db.execute("SELECT COUNT(*) FROM albums WHERE added >= ?", (week,)).fetchone()[0]
+            new_versions = self.db.execute(
+                "SELECT COUNT(*) FROM albums a WHERE a.added >= ? AND "
+                "(SELECT COUNT(*) FROM albums b WHERE b.work_id = a.work_id AND b.id != a.id) > 0", (week,)).fetchone()[0]
+            plays = self.db.execute("SELECT COUNT(*) FROM plays WHERE at >= ?", (week,)).fetchone()[0]
+            hours = self.db.execute("SELECT COALESCE(SUM(t.duration),0) FROM plays p JOIN tracks t ON t.id = p.track_id "
+                                    "WHERE p.at >= ?", (week,)).fetchone()[0] / 3600
+        return {"added": added, "new_versions": new_versions, "plays": plays, "hours": round(hours, 1)}
+
+    def new_versions(self, limit: int = 12):
+        """Recently added albums that are another version of something you already had."""
+        return self._album_rows("WHERE (SELECT COUNT(*) FROM albums b WHERE b.work_id = a.work_id AND b.id != a.id) > 0",
+                                [], "a.added DESC", limit=limit)
+
+    def recently_added(self, limit: int = 18):
+        return self._album_rows("", [], "a.added DESC", limit=limit)
 
     def album(self, album_id):
         a = self._album_rows("WHERE a.id=?", (album_id,))
@@ -1113,17 +1314,42 @@ class Library:
             }
         return {
             "work_id": work_id,
-            "title": split_edition(vers[0]["title"])[0],
+            "title": work_title(vers),
             "album_artist": vers[0]["album_artist"],
             "reference": ref["id"],
             "versions": vers,
             "matrix": [matrix[k] for k in order],
         }
 
+    # the spelling most of an artist's albums use, shown as the artist's name
+    _ARTIST_NAME = """(SELECT a2.album_artist FROM albums a2 WHERE a2.artist_key=a.artist_key
+        GROUP BY a2.album_artist ORDER BY COUNT(*) DESC, LENGTH(a2.album_artist) DESC, a2.album_artist LIMIT 1)"""
+
     def artists(self):
-        return self._q("""SELECT album_artist name, COUNT(DISTINCT work_id) works, COUNT(*) albums,
-            (SELECT id FROM albums a2 WHERE a2.album_artist=a.album_artist AND has_art=1 LIMIT 1) art
-            FROM albums a GROUP BY album_artist ORDER BY album_artist COLLATE NOCASE""")
+        """One entry per artist (spellings joined), named by its most used spelling.
+        One pass over the albums: per-artist subqueries took seconds on big libraries."""
+        with self.lock:
+            rows = self.db.execute("SELECT id, artist_key, album_artist, work_id, has_art FROM albums").fetchall()
+        acc: dict = {}
+        for r in rows:
+            a = acc.setdefault(r["artist_key"], {"works": set(), "albums": 0, "names": {}, "art": None})
+            a["works"].add(r["work_id"])
+            a["albums"] += 1
+            n = r["album_artist"]
+            a["names"][n] = a["names"].get(n, 0) + 1
+            if a["art"] is None and r["has_art"]:
+                a["art"] = r["id"]
+        out = []
+        for key, a in acc.items():
+            # most used spelling; ties go to the longer, then alphabetical (as before)
+            name = min(a["names"].items(), key=lambda kv: (-kv[1], -len(kv[0] or ""), kv[0] or ""))[0]
+            out.append({"key": key, "name": name, "works": len(a["works"]), "albums": a["albums"],
+                        "spellings": len(a["names"]), "art": a["art"]})
+        return sorted(out, key=lambda r: (r["name"] or "").lower())
+
+    def artist_name(self, key: str) -> str | None:
+        r = self._q(f"SELECT {self._ARTIST_NAME} name FROM albums a WHERE a.artist_key=? LIMIT 1", (key,))
+        return r[0]["name"] if r else None
 
     def track(self, track_id):
         r = self._tracks_where("t.id=?", (track_id,))
@@ -1167,8 +1393,9 @@ class Library:
             targs += [f"%{w}%"] * len(track_cols)
         like = f"%{q}%"
         return {
-            "artists": self._q("""SELECT album_artist name, COUNT(DISTINCT work_id) works FROM albums
-                WHERE album_artist LIKE ? GROUP BY album_artist LIMIT ?""", (like, limit)),
+            "artists": self._q(f"""SELECT a.artist_key key, {self._ARTIST_NAME} name, COUNT(DISTINCT a.work_id) works
+                FROM albums a WHERE a.artist_key IN (SELECT artist_key FROM albums WHERE album_artist LIKE ?)
+                GROUP BY a.artist_key LIMIT ?""", (like, limit)),
             "albums": albums,
             "tracks": self._tracks_where(" AND ".join(twhere), targs, limit),
         }
@@ -1265,6 +1492,14 @@ class Library:
         return self._q("""SELECT t.id, t.path, t.mtime, t.is_dsd, t.codec FROM tracks t
             LEFT JOIN analysis a ON a.track_id=t.id
             WHERE a.track_id IS NULL OR a.mtime <> t.mtime OR a.env IS NULL LIMIT ?""", (limit,))
+
+    def analysis_counts(self) -> tuple[int, int]:
+        """(tracks still to analyse, all tracks)."""
+        with self.lock:
+            total = self.db.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+            todo = self.db.execute("""SELECT COUNT(*) FROM tracks t LEFT JOIN analysis a ON a.track_id=t.id
+                WHERE a.track_id IS NULL OR a.mtime <> t.mtime OR a.env IS NULL""").fetchone()[0]
+        return todo, total
 
     def store_analysis(self, track_id, mtime, res: dict):
         with self.lock:

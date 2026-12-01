@@ -1,0 +1,5 @@
+# extra packages for the desktop app (on top of ../requirements.txt and ../agent/requirements.txt)
+pystray>=0.19
+pywebview>=5.0
+pyinstaller>=6.0
+pyobjc-framework-Cocoa>=10.0; sys_platform == "darwin"
