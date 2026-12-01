@@ -1054,6 +1054,91 @@ def streamer_remove(ip: str):
     return _streamer_list()
 
 
+@app.post("/api/zones/{zone_id}/transfer")
+async def zone_transfer(zone_id: str, request: Request):
+    """Move what's playing (queue, track and position) to another zone; this one stops."""
+    src = _zone(zone_id)
+    dst = _zone((await request.json()).get("to") or "")
+    if dst.id == src.id:
+        raise HTTPException(400, "Choose a different zone")
+    if not src.queue:
+        raise HTTPException(400, f"Nothing is queued on {src.name}")
+    queue, index, pos = list(src.queue), src.index, src.current_position()
+    was_playing = src.state in ("playing", "buffering")
+    try:
+        await src.stop()
+    except Exception:
+        log.info("transfer: couldn't stop %s", src.name)
+    try:
+        await dst.guard_start_volume()
+    except Exception:
+        pass
+    await dst.play_tracks(queue, index, pos)
+    if not was_playing:
+        try:
+            await dst.pause()
+        except Exception:
+            pass
+    return {"from": src.to_dict(), "to": dst.to_dict()}
+
+
+_sleep: dict[str, dict] = {}       # zone id -> {"at": epoch | None, "end_of_track": track index | None, "task"}
+
+
+def _sleep_view(zid: str) -> dict:
+    t = _sleep.get(zid)
+    if not t:
+        return {"active": False}
+    return {"active": True, "at": t.get("at"), "end_of_track": t.get("end_of_track") is not None,
+            "left": round(t["at"] - time.time()) if t.get("at") else None}
+
+
+@app.get("/api/zones/{zone_id}/sleep")
+def zone_sleep(zone_id: str):
+    _zone(zone_id)
+    return _sleep_view(zone_id)
+
+
+@app.post("/api/zones/{zone_id}/sleep")
+async def zone_sleep_set(zone_id: str, request: Request):
+    """Sleep timer: {"minutes": n} or {"end_of_track": true}; {} cancels. Pauses the zone
+    (and turns an Eversolo off, if asked with "power_off": true)."""
+    z = _zone(zone_id)
+    body = await request.json()
+    old = _sleep.pop(zone_id, None)
+    if old and old.get("task"):
+        old["task"].cancel()
+    if not body.get("minutes") and not body.get("end_of_track"):
+        return _sleep_view(zone_id)
+    entry = {"at": time.time() + float(body["minutes"]) * 60 if body.get("minutes") else None,
+             "end_of_track": z.index if body.get("end_of_track") else None}
+
+    async def run():
+        try:
+            while True:
+                await asyncio.sleep(1)
+                if entry["at"] and time.time() >= entry["at"]:
+                    break
+                if entry["end_of_track"] is not None and (z.index != entry["end_of_track"] or z.state == "stopped"):
+                    break
+            await z.pause()
+            if body.get("power_off") and getattr(z, "eversolo", False):
+                await z.power_off()
+            log.info("sleep timer: %s paused", z.name)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            log.exception("sleep timer on %s", z.name)
+        finally:
+            if _sleep.get(zone_id) is entry:
+                _sleep.pop(zone_id, None)
+                z.notify()
+    entry["task"] = asyncio.create_task(run())
+    _sleep[zone_id] = entry
+    z.notify()
+    return _sleep_view(zone_id)
+
+
 @app.post("/api/zones/{zone_id}/power")
 async def zone_power(zone_id: str, request: Request):
     """{"action": "on" | "off" | "forget"}: Wake-on-LAN, the Eversolo's own power-off,

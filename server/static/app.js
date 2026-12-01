@@ -107,6 +107,8 @@ function openZones(reason) {
 function closeZones() { $("#sheet-bg").classList.remove("open"); $("#sheet").classList.remove("open", "wide"); }
 $("#sheet-bg").onclick = closeZones;
 $("#zone-btn").onclick = () => openZones();
+$("#t-zone").onclick = () => openZones();
+$("#t-volchip").onclick = (e) => { e.stopPropagation(); openZonePanel(); };
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeZones(); });
 
 function zoneSubtitle(z) {
@@ -227,10 +229,153 @@ async function renderTransport() {
   const sp = z?.signal_path;
   $("#t-q").innerHTML = sp ? `<span class="lamp ${esc(sp.quality)}"></span>${esc(qualityLabel(sp.quality))}` : "";
   renderVolume($("#t-vol"), z);
+  renderChips(z);
   renderPosition();
   if (t && t.id !== lastWaveTrack) { lastWaveTrack = t.id; await peaksFor(t.id); renderPosition(); }
 }
 const qualityLabel = (q) => ({ "bit-perfect": "Bit-perfect", lossless: "Lossless", converted: "Converted", upsampled: "Upsampled" }[q] || "");
+
+/* ---------- the bar's zone and volume chips, and the zone panel (as Roon) ---------- */
+function volShort(v) {
+  if (!v || v.value == null) return "";
+  return v.unit === "dB" ? (Math.round(v.value * 10) / 10).toFixed(Math.abs(v.step) < 1 ? 1 : 0) : String(Math.round(v.value));
+}
+function renderChips(z) {
+  const zc = $("#t-zone"), vc = $("#t-volchip");
+  if (!zc) return;
+  zc.querySelector("use").setAttribute("href", "#" + zoneIcon(z?.kind));
+  $("#t-zone-name").textContent = z ? z.name : "Choose zone";
+  zc.title = z ? `Playing to ${z.name}. Choose another zone` : "Choose a zone";
+  const v = z?.vol;
+  vc.hidden = !z;
+  $("#t-vol-n").textContent = v ? (z.muted ? "Muted" : volShort(v)) : "";
+  vc.classList.toggle("muted", !!z?.muted);
+  vc.title = v ? `Volume ${volText(v, v.value)}` : "Zone controls";
+  if (!$("#zpanel").hidden) renderZonePanel(true);
+}
+
+let zpanelTab = "vol";
+async function renderZonePanel(update) {
+  const el = $("#zpanel"), z = zone();
+  if (!z) { closeZonePanel(); return; }
+  const v = z.vol, p = z.power || {};
+  const id = encodeURIComponent(z.id);
+  const sp = z.signal_path || {};
+  const dspOn = ["upsampled", "eq"].includes(sp.quality);
+  const canDsp = z.kind === "agent" || z.kind === "upnp";
+  const actions = `<div class="zp-actions" role="toolbar" aria-label="${esc(z.name)}">
+      ${p.can_off || p.can_on ? `<button class="zp-act ${z.online ? "lit" : ""}" data-zp="power" title="${z.online ? "Turn off (two taps)" : "Turn on"}" aria-label="${z.online ? "Turn off" : "Turn on"} ${esc(z.name)}"><svg class="icon"><use href="#i-power"/></svg></button>` : ""}
+      <button class="zp-act ${zpanelTab === "sleep" ? "sel" : ""} ${S.sleep?.active ? "lit" : ""}" data-zp="sleep" title="Sleep timer" aria-label="Sleep timer"><svg class="icon"><use href="#i-moon"/></svg></button>
+      ${canDsp ? `<button class="zp-act zp-dsp ${zpanelTab === "dsp" ? "sel" : ""} ${dspOn ? "lit" : ""}" data-zp="dsp" title="DSP: upsampling and EQ" aria-label="DSP">DSP</button>` : ""}
+      <button class="zp-act ${zpanelTab === "transfer" ? "sel" : ""}" data-zp="transfer" title="Transfer to another zone" aria-label="Transfer to another zone"><svg class="icon"><use href="#i-transfer"/></svg></button>
+      <a class="zp-act" href="#/settings" data-zp="settings" title="Zone settings" aria-label="Zone settings"><svg class="icon"><use href="#i-gear"/></svg></a>
+    </div>`;
+  let body = "";
+  if (zpanelTab === "vol") {
+    body = v ? `<div class="zp-vol">
+        <button class="zp-mute ${z.muted ? "on" : ""}" data-zp="mute" aria-pressed="${!!z.muted}" aria-label="Mute"><svg class="icon"><use href="#i-vol"/></svg><span>${z.muted ? "Muted" : esc(volShort(v))}</span></button>
+        <div class="zp-slider"><input type="range" min="${v.min}" max="${v.max}" step="${v.step}" value="${v.value ?? v.min}" aria-label="Volume on ${esc(z.name)}">
+          <div class="zp-range faint small"><span>${esc(volShort({ ...v, value: v.min }))}</span><span>${v.limit != null ? `limit ${esc(volShort({ ...v, value: v.max }))}` : esc(volShort({ ...v, value: v.max }))}</span></div></div>
+        <button class="zp-step" data-zp="down" aria-label="Volume down one step (${esc(String(v.step))} ${esc(v.unit || "")})"><svg class="icon"><use href="#i-minus"/></svg></button>
+        <button class="zp-step" data-zp="up" aria-label="Volume up one step"><svg class="icon"><use href="#i-plus"/></svg></button>
+      </div>` : `<p class="faint small zp-note">${z.kind === "agent" ? "Volume is set on the DAC itself (bit-perfect)." : z.kind === "phone" ? "Use the phone's volume buttons." : "This zone has no volume control."}</p>`;
+  } else if (zpanelTab === "sleep") {
+    const sl = S.sleep || {};
+    body = `<div class="zp-sleep">${sl.active ? `<p class="small">${sl.end_of_track ? "Stops at the end of this track." : `Stops in ${Math.max(1, Math.round((sl.left || 0) / 60))} min.`}</p>` : `<p class="faint small">Stop playing on ${esc(z.name)} after:</p>`}
+      <div class="zp-chips">${[15, 30, 45, 60, 90].map((m) => `<button class="chip" data-sleep="${m}">${m} min</button>`).join("")}
+        <button class="chip" data-sleep="track">End of track</button>${sl.active ? `<button class="chip" data-sleep="off">Cancel timer</button>` : ""}</div></div>`;
+  } else if (zpanelTab === "dsp") {
+    const [d, e] = await Promise.all([api(`/api/zones/${id}/dsp`).catch(() => null), api(`/api/zones/${id}/eq`).catch(() => null)]);
+    const rates = z.kind === "upnp" ? (z.native_dsd ? ["DSD64", "DSD128", "DSD256", "DSD512"] : []) : (z.details?.dsd_rates || []).map((r) => `DSD${Math.round(r / 44100)}`);
+    body = `<div class="zp-dsp">
+      ${d && rates.length ? `<label class="check"><input type="checkbox" data-dsp="enabled" ${d.enabled ? "checked" : ""}> Upsample to DSD</label>
+        <select data-dsp="dsd" aria-label="DSD rate" ${d.enabled ? "" : "disabled"}>${rates.map((r) => `<option ${r === d.dsd ? "selected" : ""}>${r}</option>`).join("")}</select>` : `<p class="faint small">Upsampling: ${z.kind === "upnp" ? "this streamer doesn't play DSD" : "needs a DAC with native DSD (ASIO)"}.</p>`}
+      ${e?.supported && e.available ? `<label class="check"><input type="checkbox" data-eq="enabled" ${e.settings.enabled ? "checked" : ""} ${e.settings.bands.length || e.settings.convolution ? "" : "disabled"}> EQ${e.settings.bands.length || e.settings.convolution ? ` <span class="faint small">(${[e.settings.bands.filter((b) => b.on).length ? `${e.settings.bands.filter((b) => b.on).length} bands` : "", e.settings.convolution ? "room correction" : ""].filter(Boolean).join(", ")})</span>` : ` <span class="faint small">(none set up yet)</span>`}</label>` : ""}
+      <a class="small" href="#/settings">Filters, modulators and EQ bands in Settings</a></div>`;
+  } else if (zpanelTab === "transfer") {
+    const others = Object.values(S.zones).filter((x) => x.id !== z.id && (x.online || x.power?.can_on));
+    body = z.queue?.length ? `<div class="zp-transfer"><p class="faint small">Move what's playing on ${esc(z.name)}, from the same spot, to:</p>
+      ${others.length ? others.map((x) => `<button class="zp-zone" data-xfer="${esc(x.id)}"><svg class="icon"><use href="#${zoneIcon(x.kind)}"/></svg>${esc(x.name)}${x.online ? "" : ` <span class="faint small">(off: turns it on)</span>`}</button>`).join("") : `<p class="faint small">No other zones right now.</p>`}</div>`
+      : `<p class="faint small zp-note">Nothing queued on ${esc(z.name)} to transfer.</p>`;
+  }
+  const keepFocus = update && el.contains(document.activeElement) && document.activeElement.type === "range";
+  if (keepFocus) {           // don't rebuild under a dragging thumb; just refresh the number
+    el.querySelector(".zp-mute span").textContent = z.muted ? "Muted" : volShort(v);
+    return;
+  }
+  el.innerHTML = `<div class="zp-head"><svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg><b>${esc(z.name)}</b>
+      <span class="faint small">${esc(z.details?.model || "")}</span>${powerLabel(z) ? `<span class="faint small">· ${esc(powerLabel(z))}</span>` : ""}</div>${actions}<div class="zp-body">${body}</div>`;
+  bindZonePanel(el, z);
+}
+
+function bindZonePanel(el, z) {
+  const id = encodeURIComponent(z.id);
+  el.querySelectorAll("[data-zp]").forEach((b) => b.onclick = async (e) => {
+    const a = b.dataset.zp;
+    if (a === "settings") { closeZonePanel(); return; }
+    if (a === "up" || a === "down") { zoneControl(z.id, "volume_step", a === "up" ? 1 : -1); return; }
+    if (a === "mute") { zoneControl(z.id, "mute", !z.muted); return; }
+    if (a === "power") {
+      if (z.online && !b.classList.contains("armed")) {
+        b.classList.add("armed"); toast(`Tap power again to turn off ${z.name}`);
+        setTimeout(() => b.classList.remove("armed"), 4000); return;
+      }
+      await zonePower(z.id, z.online ? "off" : "on"); renderZonePanel(); return;
+    }
+    if (a === "sleep") S.sleep = await api(`/api/zones/${id}/sleep`).catch(() => null);
+    zpanelTab = zpanelTab === a ? "vol" : a;
+    renderZonePanel();
+  });
+  const range = el.querySelector(".zp-slider input");
+  if (range) {
+    let t;
+    range.oninput = () => {
+      el.querySelector(".zp-mute span").textContent = volShort({ ...z.vol, value: +range.value });
+      clearTimeout(t); t = setTimeout(() => zoneControl(z.id, "volume_display", +range.value), 150);
+    };
+    range.onchange = () => zoneControl(z.id, "volume_display", +range.value);
+  }
+  el.querySelectorAll("[data-sleep]").forEach((b) => b.onclick = async () => {
+    const v = b.dataset.sleep;
+    S.sleep = await api(`/api/zones/${id}/sleep`, { method: "POST", body: v === "off" ? {} : v === "track" ? { end_of_track: true } : { minutes: +v } });
+    toast(v === "off" ? "Sleep timer cancelled" : v === "track" ? `${z.name} stops after this track` : `${z.name} stops in ${v} min`);
+    renderZonePanel();
+  });
+  el.querySelectorAll("[data-dsp]").forEach((c) => c.onchange = async () => {
+    const body = c.dataset.dsp === "enabled" ? { enabled: c.checked } : { dsd: c.value, enabled: true };
+    try { await api(`/api/zones/${id}/dsp`, { method: "PUT", body }); toast(body.enabled === false ? "Upsampling off" : `Upsampling to ${body.dsd || "DSD"}`); }
+    catch (err) { toast(err.message); }
+    renderZonePanel();
+  });
+  el.querySelectorAll("[data-eq]").forEach((c) => c.onchange = async () => {
+    try { await api(`/api/zones/${id}/eq`, { method: "PUT", body: { enabled: c.checked } }); toast(c.checked ? "EQ on" : "EQ off"); }
+    catch (err) { toast(err.message); }
+    renderZonePanel();
+  });
+  el.querySelectorAll("[data-xfer]").forEach((b) => b.onclick = async () => {
+    try {
+      const r = await api(`/api/zones/${id}/transfer`, { method: "POST", body: { to: b.dataset.xfer } });
+      S.zoneId = r.to.id; store.set("zone", S.zoneId); S.zones[r.to.id] = r.to;
+      toast(`Moved to ${r.to.name}`); zpanelTab = "vol"; renderZoneButton(); renderTransport();
+    } catch (err) { toast(err.message); }
+  });
+}
+function openZonePanel() {
+  const el = $("#zpanel");
+  if (!el.hidden) { closeZonePanel(); return; }
+  zpanelTab = "vol";
+  el.hidden = false;
+  renderZonePanel();
+  setTimeout(() => el.querySelector(".zp-slider input, .zp-act")?.focus(), 30);
+}
+function closeZonePanel() { $("#zpanel").hidden = true; }
+document.addEventListener("click", (e) => {
+  const el = $("#zpanel");
+  // composedPath: the button clicked may have been redrawn (detached) by then
+  const path = e.composedPath();
+  if (el && !el.hidden && !path.includes(el) && !path.some((n) => n.id === "t-volchip")) closeZonePanel();
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeZonePanel(); });
 
 function renderPosition() {
   const z = zone(), t = z?.now_playing;

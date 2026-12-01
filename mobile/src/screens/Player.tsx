@@ -37,7 +37,7 @@ export function Volume({ zone }: { zone: Zone }) {
   const zc = (action: string, value: any) => api(`/api/zones/${encodeURIComponent(zone.id)}/control`, { body: { action, value } }).catch(() => {});
   const send = (x: number) => { clearTimeout(timer.current); timer.current = setTimeout(() => zc("volume_display", x), 150); };
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, maxWidth: 280 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, maxWidth: 360 }}>
       <Pressable onPress={() => { tap(); zc("mute", !zone.muted); }} hitSlop={8} accessibilityLabel={zone.muted ? "Unmute" : "Mute"}>
         <Icon name={zone.muted ? "volume-mute" : "volume-medium"} size={20} color={zone.muted ? t.rose : t.muted} />
       </Pressable>
@@ -56,6 +56,15 @@ export function Volume({ zone }: { zone: Zone }) {
         <View pointerEvents="none" style={{ position: "absolute", left: `${pct}%`, marginLeft: -8, width: 16, height: 16, borderRadius: 8, backgroundColor: t.text }} />
       </View>
       <Muted size={13} style={{ minWidth: 56, textAlign: "right" }}>{zone.muted ? "Muted" : volText(v, cur)}</Muted>
+      {/* one device step each (0.5 dB, or whatever the streamer is set to), within the safety limits */}
+      {(["-", "+"] as const).map((d) => (
+        <Pressable key={d} onPress={() => { tap(); zc("volume_step", d === "+" ? 1 : -1); }} hitSlop={6}
+          accessibilityLabel={d === "+" ? "Volume up one step" : "Volume down one step"}
+          style={({ pressed }) => ({ width: 34, height: 34, borderRadius: 17, alignItems: "center", justifyContent: "center",
+            backgroundColor: pressed ? t.accent : t.text })}>
+          <Icon name={d === "+" ? "add" : "remove"} size={18} color={t.bg} />
+        </Pressable>
+      ))}
     </View>
   );
 }

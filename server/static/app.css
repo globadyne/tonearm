@@ -753,3 +753,51 @@ details.drawer { border-top-color: color-mix(in srgb, var(--line) 70%, transpare
 .st-add .field { flex: 1 1 180px; margin: 0; }
 .st-add .btn { flex: 0 0 auto; }
 .zone-card .icon-btn.power.armed { color: #fff; background: var(--rose); }
+
+/* the bar's zone and volume chips (as Roon): device over its name, speaker over the level */
+.t-chip { background: none; border: 0; color: var(--text); display: grid; justify-items: center; gap: 2px;
+  padding: 4px 8px; border-radius: 10px; cursor: pointer; max-width: 110px; font: inherit; }
+.t-chip:hover { background: var(--surface-2); }
+.t-chip .icon { width: 24px; height: 24px; color: var(--muted); }
+.t-chip span { font-size: 12px; color: var(--muted); max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.t-chip.muted .icon, .t-chip.muted span { color: var(--rose); }
+#t-volchip { min-width: 58px; }
+@media (max-width: 699px) { #t-zone span { display: none; } .t-chip { padding: 4px; } }
+
+/* zone panel: actions on top, volume with − / + below */
+.zpanel { position: fixed; z-index: 30; right: 14px; bottom: calc(var(--transport-h) + 26px);
+  width: min(460px, calc(100vw - 20px)); background: var(--surface); border: 1px solid var(--line);
+  border-radius: 16px; box-shadow: var(--shadow); padding: 12px 14px 14px; }
+@media (max-width: 899px) { .zpanel { right: 10px; bottom: calc(var(--transport-h) + 76px + env(safe-area-inset-bottom)); } }
+.zp-head { display: flex; align-items: center; gap: 8px; padding: 0 2px 8px; min-width: 0; }
+.zp-head .icon { color: var(--muted); }
+.zp-head b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.zp-actions { display: flex; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.zp-act { flex: 1; display: grid; place-items: center; height: 40px; border-radius: 10px; border: 0; background: none;
+  color: var(--muted); cursor: pointer; font: 700 14px/1 var(--title, inherit); letter-spacing: .02em; text-decoration: none; }
+.zp-act:hover { background: var(--surface-2); color: var(--text); }
+.zp-act.sel { background: var(--surface-2); color: var(--text); }
+.zp-act.lit { color: var(--amber); }
+.zp-act.armed { background: var(--rose); color: #fff; }
+.zp-body { padding-top: 12px; }
+.zp-vol { display: grid; grid-template-columns: auto 1fr auto auto; gap: 10px; align-items: center; }
+.zp-mute { display: flex; align-items: center; gap: 6px; background: none; border: 0; color: var(--text); cursor: pointer;
+  font: inherit; font-variant-numeric: tabular-nums; min-width: 76px; padding: 4px; }
+.zp-mute.on { color: var(--rose); }
+.zp-slider input { width: 100%; accent-color: var(--amber); }
+.zp-range { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; margin-top: -2px; }
+.zp-step { width: 36px; height: 36px; border-radius: 50%; border: 0; background: var(--text); color: var(--bg);
+  display: grid; place-items: center; cursor: pointer; }
+.zp-step:hover { background: var(--amber); }
+.zp-step .icon { width: 18px; height: 18px; }
+.zp-note { margin: 4px 2px; }
+.zp-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.zp-chips .chip { border: 1px solid var(--line); background: var(--surface-2); color: var(--text); border-radius: 999px; padding: 6px 12px; cursor: pointer; font: inherit; font-size: 14px; }
+.zp-chips .chip:hover { border-color: var(--amber); }
+.zp-dsp { display: grid; gap: 10px; }
+.zp-dsp select { max-width: 160px; }
+.zp-transfer { display: grid; gap: 6px; }
+.zp-zone { display: flex; align-items: center; gap: 10px; padding: 10px; border-radius: 10px; border: 1px solid var(--line);
+  background: none; color: var(--text); cursor: pointer; font: inherit; text-align: left; }
+.zp-zone:hover { border-color: var(--amber); }
+@media (max-width: 699px) { #t-zone { display: none; } #t-volchip { min-width: 0; } #t-volchip span { font-size: 11px; } }

@@ -16,6 +16,10 @@ try { var t = JSON.parse(localStorage.getItem("theme") || "null"); if (t) docume
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-transfer" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h14l-3-3M20 16H6l3 3"/></symbol>
+  <symbol id="i-minus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 12h12"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 6v12M6 12h12"/></symbol>
   <symbol id="i-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.3 6.6a8 8 0 1 0 11.4 0"/></symbol>
   <symbol id="i-lib" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
   <symbol id="i-artist" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/></symbol>
@@ -72,7 +76,9 @@ try { var t = JSON.parse(localStorage.getItem("theme") || "null"); if (t) docume
     <a href="#/now" aria-label="Open now playing"><img class="t-art" id="t-art" alt=""></a>
     <div class="t-meta"><div class="tt" id="t-title">Nothing playing</div><div class="ta" id="t-artist">Pick an album to start</div></div>
     <div class="t-q" id="t-q"></div>
-    <div class="volbox t-vol" id="t-vol"></div>
+    <div class="volbox t-vol" id="t-vol" hidden></div>
+    <button class="t-chip" id="t-zone" aria-haspopup="dialog" aria-label="Zone"><svg class="icon"><use href="#i-speaker"/></svg><span id="t-zone-name"></span></button>
+    <button class="t-chip" id="t-volchip" aria-haspopup="dialog" aria-label="Volume and zone controls"><svg class="icon"><use href="#i-vol"/></svg><span id="t-vol-n"></span></button>
     <div class="t-ctl">
       <button id="b-prev" aria-label="Previous"><svg class="icon"><use href="#i-prev"/></svg></button>
       <button id="b-play" class="play" aria-label="Play"><svg class="icon"><use href="#i-play"/></svg></button>
@@ -90,6 +96,7 @@ try { var t = JSON.parse(localStorage.getItem("theme") || "null"); if (t) docume
   <a href="#/now" data-nav="now"><svg class="icon"><use href="#i-now"/></svg>Playing</a>
 </nav>
 
+<div class="zpanel" id="zpanel" role="dialog" aria-label="Zone controls" hidden></div>
 <div class="sheet-bg" id="sheet-bg"></div>
 <div class="sheet" id="sheet" role="dialog" aria-label="Choose zone"></div>
 <div class="toast" id="toast" role="status"></div>
