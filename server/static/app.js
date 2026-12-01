@@ -735,6 +735,8 @@ function connect() {
     } else if (m.type === "zone") {
       const prev = S.zones[m.zone.id];
       S.zones[m.zone.id] = m.zone;
+      // an AirPlay device refused the stream for want of a password or a pairing code: ask once
+      if (m.zone.airplay?.prompt && m.zone.airplay.prompt !== prev?.airplay?.prompt && !m.zone.airplay.pairing_in_progress) openAirplayAuth(m.zone);
       zonesBadge();
       if (location.hash.startsWith("#/zones")) scheduleZones();
       if (m.zone.id === S.zoneId) {
@@ -1702,6 +1704,87 @@ async function renderEversolo(el, z) {
   f.screen_off_delay.onchange = save;
 }
 
+/* AirPlay: a saved password ("Require password") and pairing with the code the device shows */
+function airplaySummary(a) {
+  const bits = [];
+  if (a.has_password) bits.push("Password saved");
+  else if (a.needs_password) bits.push("Asks for a password");
+  if (a.paired) bits.push("Paired");
+  else if (a.pairing === "Mandatory") bits.push("Needs pairing");
+  return bits.join(", ") || "No password or pairing needed";
+}
+
+function renderAirplay(el, z) {
+  if (!z || !z.airplay) return;
+  const a = z.airplay;
+  el.innerHTML = `<details class="drawer dsp"><summary><span class="d-title">AirPlay password and pairing</span>
+      <span class="d-sum">${esc(airplaySummary(a))}</span></summary>
+    <form class="dsp-form ap-form" onsubmit="return false">
+      <label class="field">AirPlay password ${a.has_password ? `<span class="saved">Saved</span>` : ""}
+        <input type="password" name="pw" autocomplete="off" placeholder="${a.has_password ? "Leave empty to keep the saved password" : "The password set on the device"}"></label>
+      <div class="actions"><button class="btn" type="submit">Save password</button>
+        ${a.has_password ? `<button class="btn ghost" type="button" data-ap="rm-pw">Remove password</button>` : ""}</div>
+      <p class="faint small">Kept on the Tonearm server and only sent to ${esc(z.name)}; it's never shown again here.</p>
+      <div class="actions"><button class="btn" type="button" data-ap="pair">${a.paired ? "Pair again" : "Pair with a code"}</button>
+        ${a.paired ? `<button class="btn ghost" type="button" data-ap="unpair">Forget pairing</button>` : ""}</div>
+      <p class="faint small">For an Apple TV, HomePod or speaker that shows a code on screen. Tonearm asks ${esc(z.name)} for a code, you type it here, and it's remembered so the code isn't asked for again.</p>
+    </form></details>`;
+  const f = el.querySelector("form"), url = `/api/zones/${encodeURIComponent(z.id)}/airplay`;
+  const redraw = (info) => { z.airplay = { ...z.airplay, ...info }; renderAirplay(el, z); el.querySelector("details").open = true; };
+  f.onsubmit = async () => {
+    if (!f.pw.value) return toast("Type the password first");
+    try { redraw(await api(url, { method: "PUT", body: { password: f.pw.value } })); toast("Password saved"); } catch (e) { toast(e.message); }
+  };
+  el.querySelector('[data-ap="rm-pw"]')?.addEventListener("click", async () => {
+    try { redraw(await api(url, { method: "PUT", body: { password: null } })); toast("Password removed"); } catch (e) { toast(e.message); }
+  });
+  el.querySelector('[data-ap="unpair"]')?.addEventListener("click", async () => {
+    try { redraw(await api(url, { method: "PUT", body: { forget_pairing: true } })); toast("Pairing forgotten"); } catch (e) { toast(e.message); }
+  });
+  el.querySelector('[data-ap="pair"]').onclick = () => openAirplayAuth(z, "pin");
+}
+
+/* The sheet that asks for the password or the on-screen code */
+async function openAirplayAuth(z, want) {
+  want = want || z.airplay?.prompt || "pin";
+  const url = `/api/zones/${encodeURIComponent(z.id)}/airplay`;
+  const retry = () => { closeZones(); if (z.queue?.length) api(`/api/zones/${encodeURIComponent(z.id)}/control`, { method: "POST", body: { action: "resume" } }).catch(() => {}); };
+  if (want === "password") {
+    const sheet = openSheet(`<h2 style="margin-top:0">AirPlay password for ${esc(z.name)}</h2>
+      <p class="muted">${esc(z.name)} is set to require a password. Tonearm saves it so you're only asked once.</p>
+      <form class="ap-ask" onsubmit="return false"><label class="field">Password<input type="password" name="pw" autocomplete="off" required></label>
+        <div class="actions"><button class="btn primary" type="submit">Save and play</button><button class="btn ghost" type="button" data-x>Not now</button></div>
+        <p class="faint small ap-msg" aria-live="polite"></p></form>`);
+    const f = sheet.querySelector("form");
+    f.pw.focus();
+    sheet.querySelector("[data-x]").onclick = closeZones;
+    f.onsubmit = async () => {
+      try { await api(url, { method: "PUT", body: { password: f.pw.value } }); toast("Password saved"); retry(); }
+      catch (e) { f.querySelector(".ap-msg").textContent = e.message; }
+    };
+    return;
+  }
+  const sheet = openSheet(`<h2 style="margin-top:0">Pair with ${esc(z.name)}</h2>
+    <p class="muted ap-msg" aria-live="polite">Asking ${esc(z.name)} for a code…</p>
+    <form class="ap-ask" onsubmit="return false" hidden><label class="field">Code shown on ${esc(z.name)}
+        <input type="text" name="pin" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*" maxlength="8" required></label>
+      <div class="actions"><button class="btn primary" type="submit">Pair</button><button class="btn ghost" type="button" data-x>Cancel</button></div></form>`);
+  const f = sheet.querySelector("form"), msg = sheet.querySelector(".ap-msg");
+  const cancel = () => { api(`${url}/pair`, { method: "POST", body: { cancel: true } }).catch(() => {}); closeZones(); };
+  sheet.querySelector("[data-x]").onclick = cancel;
+  try {
+    const r = await api(`${url}/pair`, { method: "POST", body: {} });
+    msg.textContent = r.shows_code ? `Type the code ${z.name} is showing now. It's only good for this attempt.`
+                                   : `${z.name} didn't show a code. If it has a fixed code (often on a sticker or in its app), type that.`;
+    f.hidden = false; f.pin.focus();
+  } catch (e) { msg.textContent = e.message; return; }
+  f.onsubmit = async () => {
+    msg.textContent = "Pairing…";
+    try { await api(`${url}/pair`, { method: "POST", body: { pin: f.pin.value.trim() } }); toast(`Paired with ${z.name}`); retry(); }
+    catch (e) { msg.textContent = e.message; f.hidden = true; }
+  };
+}
+
 /* Streamers by IP address: for other subnets, blocked discovery, or to give a MAC for turning one on */
 async function renderStreamers(el, list) {
   if (!el) return;
@@ -1792,7 +1875,8 @@ async function renderSettings() {
         ${z.kind === "agent" || (z.kind === "upnp" && z.native_dsd) ? `<div class="dsp-panel" data-dsp-zone="${esc(z.id)}"></div>` : ""}
         ${z.kind === "agent" || z.kind === "upnp" ? `<div class="dsp-panel" data-eq-zone="${esc(z.id)}"></div>` : ""}
         ${z.vol ? `<div class="dsp-panel" data-vol-zone="${esc(z.id)}"></div>` : ""}
-        ${z.power?.eversolo ? `<div class="dsp-panel" data-ev-zone="${esc(z.id)}"></div>` : ""}</span></li>`).join("")}</ul>` : ""}
+        ${z.power?.eversolo ? `<div class="dsp-panel" data-ev-zone="${esc(z.id)}"></div>` : ""}
+        ${z.kind === "airplay" ? `<div class="dsp-panel" data-ap-zone="${esc(z.id)}"></div>` : ""}</span></li>`).join("")}</ul>` : ""}
     <p class="muted" style="margin-top:10px">Streamers and Apple TVs are found automatically; Windows and Mac players and phones join when Tonearm runs on them.</p>
 
     <h2>Streamers by IP address</h2>
@@ -1811,6 +1895,7 @@ async function renderSettings() {
   });
   renderStreamers($("#streamers"));
   view.querySelectorAll("[data-ev-zone]").forEach((el) => renderEversolo(el, S.zones[el.dataset.evZone]));
+  view.querySelectorAll("[data-ap-zone]").forEach((el) => renderAirplay(el, S.zones[el.dataset.apZone]));
   view.querySelectorAll("[data-dsp-zone]").forEach((el) => renderDsp(el, S.zones[el.dataset.dspZone]));
   view.querySelectorAll("[data-eq-zone]").forEach((el) => renderEq(el, S.zones[el.dataset.eqZone]));
   view.querySelectorAll("[data-vol-zone]").forEach((el) => renderVolumePanel(el, S.zones[el.dataset.volZone]));

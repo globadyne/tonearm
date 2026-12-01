@@ -973,6 +973,47 @@ async def zone_eversolo_set(zone_id: str, request: Request):
     return st
 
 
+@app.put("/api/zones/{zone_id}/airplay")
+async def zone_airplay_set(zone_id: str, request: Request):
+    """{"password": "..."} saves it (null/"" removes it); {"forget_pairing": true}.
+    The password is kept on the server and never sent back."""
+    z = _zone(zone_id)
+    if z.kind != "airplay":
+        raise HTTPException(404, "Not an AirPlay device")
+    body = await request.json()
+    if "password" in body:
+        await z.set_password((body.get("password") or "").strip() or None)
+    if body.get("forget_pairing"):
+        await z.forget_pairing()
+    return z.airplay_info()
+
+
+@app.post("/api/zones/{zone_id}/airplay/pair")
+async def zone_airplay_pair(zone_id: str, request: Request):
+    """{} asks the device to show a code; {"pin": "1234"} finishes; {"cancel": true}."""
+    z = _zone(zone_id)
+    if z.kind != "airplay":
+        raise HTTPException(404, "Not an AirPlay device")
+    body = await request.json()
+    try:
+        if body.get("cancel"):
+            await z.pair_cancel()
+            return {"ok": True}
+        if body.get("pin") not in (None, ""):
+            if not str(body["pin"]).strip().isdigit():
+                raise HTTPException(400, "The code is the digits shown on the device.")
+            ok = await z.pair_finish(body["pin"])
+            if not ok:
+                raise HTTPException(400, "That code wasn't accepted. Start again to get a new one.")
+            return {"ok": True, **z.airplay_info()}
+        return await z.pair_begin()
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.warning("AirPlay pairing with %s failed: %s", z.name, e)
+        raise HTTPException(400, f"Pairing failed: {e}")
+
+
 # ---------------- streamers by IP address ----------------
 def _streamer_list():
     from .zones import power
