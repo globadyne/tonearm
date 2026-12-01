@@ -12,6 +12,7 @@ without DSD support becomes FLAC 24/176.4 or 24/352.8, flagged as converted.
 from __future__ import annotations
 
 import asyncio
+import os
 import html
 import logging
 import socket
@@ -160,8 +161,9 @@ class Renderer:
         return out
 
 
-async def ssdp_search(timeout: float = 3.0) -> set[str]:
-    """M-SEARCH for media renderers; returns description URLs."""
+async def ssdp_search(timeout: float = 3.0, host: str | None = None) -> set[str]:
+    """M-SEARCH for media renderers; returns description URLs. With host, the
+    search goes straight to that address (works across subnets and VLANs)."""
     loop = asyncio.get_running_loop()
     found: set[str] = set()
 
@@ -179,7 +181,7 @@ async def ssdp_search(timeout: float = 3.0) -> set[str]:
            f"MX: 2\r\nST: {RENDERER_ST}\r\n\r\n").encode()
     try:
         for _ in range(2):
-            transport.sendto(msg, SSDP_ADDR)
+            transport.sendto(msg, (host, int(os.environ.get("TONEARM_SSDP_PORT", "1900"))) if host else SSDP_ADDR)
             await asyncio.sleep(timeout / 2)
     finally:
         transport.close()
@@ -728,9 +730,14 @@ class UpnpDiscovery:
             return
         self._searching = True
         try:
+            from . import power
             locations = set(config.RENDERERS)
             if not self.static_only:
                 locations |= await ssdp_search()
+            # streamers added by IP address (other subnets, or discovery blocked)
+            for ip in power.manual():
+                if not any(z.ip == ip and z.online for z in self.known.values()):
+                    locations |= await ssdp_search(timeout=2.0, host=ip)
             for loc in locations:
                 if loc in self.known:
                     continue

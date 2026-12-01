@@ -1523,6 +1523,37 @@ async function renderAppServer() {
 }
 window.addEventListener("pywebviewready", () => { if (location.hash.startsWith("#/settings")) renderAppServer(); });
 
+/* Streamers by IP address: for other subnets, blocked discovery, or to give a MAC for turning one on */
+async function renderStreamers(el, list) {
+  if (!el) return;
+  list = list || await api("/api/streamers").catch(() => []);
+  el.innerHTML = `<p class="muted" style="margin:0 0 10px">If a streamer isn't found (another subnet or VLAN, or a router that blocks discovery), add it by its IP address. The MAC address lets Tonearm turn it on; the Eversolo reports its own once it's been seen switched on.</p>
+    ${list.length ? `<ul class="list">${list.map((x) => `<li>
+      <svg class="icon"><use href="#i-speaker"/></svg>
+      <span class="grow"><div>${esc(x.name || "Not found yet")}${x.manual ? ` <span class="faint small">· added by IP</span>` : ""}</div>
+        <div class="faint" style="font-size:14px">${esc(x.ip || "")}${x.mac ? ` · MAC ${esc(x.mac)}` : " · MAC not known yet (needed to turn it on)"}${x.online ? "" : " · off or unreachable"}</div></span>
+      ${x.manual ? `<button class="btn ghost small-btn" data-st-rm="${esc(x.ip)}">Remove</button>` : ""}</li>`).join("")}</ul>` : ""}
+    <form class="st-add" onsubmit="return false">
+      <label class="field">IP address<input type="text" name="ip" inputmode="decimal" placeholder="192.168.1.50" autocomplete="off" required></label>
+      <label class="field">MAC address (optional)<input type="text" name="mac" placeholder="a8:b1:c2:d3:e4:f5" autocomplete="off"></label>
+      <button class="btn" type="submit">Add streamer</button>
+    </form>
+    <p class="faint small st-msg" aria-live="polite"></p>`;
+  const form = el.querySelector(".st-add"), msg = el.querySelector(".st-msg");
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = form.querySelector("button");
+    btn.disabled = true;
+    msg.textContent = form.mac.value ? `Looking for it at ${form.ip.value} (waking it if it's off; up to a minute)…` : `Looking for it at ${form.ip.value}…`;
+    try {
+      const r = await api("/api/streamers", { method: "POST", body: { ip: form.ip.value.trim(), mac: form.mac.value.trim() || null } });
+      if (r.found) toast(`Added ${r.name}`); else toast(r.message);
+      renderStreamers(el, r.streamers);
+    } catch (err) { msg.textContent = err.message; btn.disabled = false; }
+  };
+  el.querySelectorAll("[data-st-rm]").forEach((b) => b.onclick = async () => renderStreamers(el, await api(`/api/streamers/${encodeURIComponent(b.dataset.stRm)}`, { method: "DELETE" })));
+}
+
 async function renderSettings() {
   setNav("settings");
   const cur = store.get("theme", null);
@@ -1582,7 +1613,10 @@ async function renderSettings() {
         ${z.kind === "agent" || (z.kind === "upnp" && z.native_dsd) ? `<div class="dsp-panel" data-dsp-zone="${esc(z.id)}"></div>` : ""}
         ${z.kind === "agent" || z.kind === "upnp" ? `<div class="dsp-panel" data-eq-zone="${esc(z.id)}"></div>` : ""}
         ${z.vol ? `<div class="dsp-panel" data-vol-zone="${esc(z.id)}"></div>` : ""}</span></li>`).join("")}</ul>` : ""}
-    <p class="muted" style="margin-top:10px">DLNA renderers and Apple TVs are found automatically. If one doesn't appear, add its description URL to TONEARM_RENDERERS on the server. Windows PCs join when Tonearm Agent runs on them.</p>`;
+    <p class="muted" style="margin-top:10px">Streamers and Apple TVs are found automatically; Windows and Mac players and phones join when Tonearm runs on them.</p>
+
+    <h2>Streamers by IP address</h2>
+    <div id="streamers"></div>`;
   view.querySelectorAll("[data-theme-id]").forEach((b) => b.onclick = () => {
     applyTheme(b.dataset.themeId || null);
     view.querySelectorAll("[data-theme-id]").forEach((x) => x.setAttribute("aria-checked", x === b ? "true" : "false"));
@@ -1595,6 +1629,7 @@ async function renderSettings() {
     const keep = mf.folders.filter((_, i) => i !== +b.dataset.rmf).map((f) => f.path);
     try { await saveFolders(keep); toast("Folder removed from the library"); renderSettings(); } catch (e) { toast(e.message); }
   });
+  renderStreamers($("#streamers"));
   view.querySelectorAll("[data-dsp-zone]").forEach((el) => renderDsp(el, S.zones[el.dataset.dspZone]));
   view.querySelectorAll("[data-eq-zone]").forEach((el) => renderEq(el, S.zones[el.dataset.eqZone]));
   view.querySelectorAll("[data-vol-zone]").forEach((el) => renderVolumePanel(el, S.zones[el.dataset.volZone]));

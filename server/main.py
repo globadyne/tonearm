@@ -147,7 +147,7 @@ async def lifespan(app: FastAPI):
     run_scan()
     tasks = [asyncio.create_task(rescan_loop())]
     discovery = os.environ.get("TONEARM_DISCOVERY", "1") != "0"
-    if discovery or config.RENDERERS:
+    if True:        # also without discovery: renderers listed by hand, or added by IP in Settings
         upnp = UpnpDiscovery(zones, library, media_base)
         upnp.static_only = not discovery
         zones.upnp = upnp
@@ -951,6 +951,87 @@ async def zone_play(zone_id: str, request: Request):
         return z.to_dict()
     await go()
     return z.to_dict()
+
+
+# ---------------- streamers by IP address ----------------
+def _streamer_list():
+    from .zones import power
+    man = power.manual()
+    out = []
+    for z in zones.zones.values():
+        if z.kind == "upnp":
+            out.append({"zone": z.id, "name": z.name, "ip": z.ip, "mac": z.mac, "online": z.online,
+                        "model": z.details.get("model"), "manual": z.ip in man, "eversolo": z.eversolo})
+    for ip, m in man.items():
+        if not any(x["ip"] == ip for x in out):
+            out.append({"zone": None, "name": None, "ip": ip, "mac": m.get("mac"), "online": False, "manual": True})
+    return sorted(out, key=lambda x: ((x["name"] or "~").lower(), x["ip"] or ""))
+
+
+@app.get("/api/streamers")
+def streamers():
+    return _streamer_list()
+
+
+@app.post("/api/streamers")
+async def streamer_add(request: Request):
+    """Add a network streamer by IP address (and, optionally, its MAC for turning it on).
+    Looks for it right away; if it's off and the MAC is given, wakes it first."""
+    from .zones import power
+    body = await request.json()
+    ip = (body.get("ip") or "").strip()
+    if not power.valid_ip(ip):
+        raise HTTPException(400, "Enter an IP address like 192.168.1.50")
+    mac = None
+    if body.get("mac"):
+        mac = power.norm_mac(body["mac"])
+        if not mac:
+            raise HTTPException(400, "That MAC address doesn't look right (like a8:b1:c2:d3:e4:f5)")
+    power.set_manual(ip, mac)
+    # a zone at that address already: just give it the MAC
+    z = next((z for z in zones.zones.values() if z.kind == "upnp" and z.ip == ip), None)
+    if z is not None:
+        if mac:
+            z.mac = mac
+            power.remember(z.r.udn, mac=mac)
+            z.notify()
+        return {"found": True, "zone": z.id, "name": z.name, "streamers": _streamer_list()}
+    up = getattr(zones, "upnp", None)
+    if up is None:
+        raise HTTPException(503, "Renderer discovery isn't running")
+    woke = False
+    for attempt in range(2):
+        await up.search_once()
+        z = next((z for z in zones.zones.values() if z.kind == "upnp" and z.ip == ip), None)
+        if z or attempt or not mac:
+            break
+        # nothing answered: maybe it's off. Wake it and look again.
+        woke = True
+        await power.wake(mac, ip)
+        for _ in range(45):
+            await asyncio.sleep(2)
+            if await upnp_answers(ip):
+                break
+    if z is None:
+        return {"found": False, "woke": woke, "streamers": _streamer_list(),
+                "message": f"No streamer answered at {ip}" + (" after waking it" if woke else "")
+                           + ". Tonearm will keep looking for it there."}
+    if mac:
+        z.mac = mac
+        power.remember(z.r.udn, mac=mac)
+    return {"found": True, "zone": z.id, "name": z.name, "streamers": _streamer_list()}
+
+
+async def upnp_answers(ip: str) -> bool:
+    from .zones.upnp import ssdp_search
+    return bool(await ssdp_search(timeout=1.0, host=ip))
+
+
+@app.delete("/api/streamers/{ip}")
+def streamer_remove(ip: str):
+    from .zones import power
+    power.set_manual(ip, remove=True)
+    return _streamer_list()
 
 
 @app.post("/api/zones/{zone_id}/power")

@@ -184,3 +184,37 @@ async def wake(mac: str, ip: str | None = None):
     for _ in range(2):          # twice, a second apart: some NICs miss the first right after sleeping
         await asyncio.to_thread(send_magic_packet, mac, ip)
         await asyncio.sleep(1.0)
+
+
+# ---------------- streamers added by IP address ----------------
+_MANUAL = config.DATA_DIR / "streamers.json"
+
+
+def manual() -> dict:
+    """{ip: {"mac": ...}} for streamers entered by hand."""
+    with _lock:
+        try:
+            return json.loads(_MANUAL.read_text())
+        except Exception:
+            return {}
+
+
+def set_manual(ip: str, mac: str | None = None, remove: bool = False):
+    with _lock:
+        try:
+            data = json.loads(_MANUAL.read_text())
+        except Exception:
+            data = {}
+        if remove:
+            data.pop(ip, None)
+        else:
+            data[ip] = {**data.get(ip, {}), **({"mac": mac} if mac else {})}
+        _MANUAL.write_text(json.dumps(data, indent=1))
+
+
+def valid_ip(ip: str) -> bool:
+    try:
+        ipaddress.ip_address(ip)
+        return True
+    except ValueError:
+        return False

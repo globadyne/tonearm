@@ -748,3 +748,7 @@ details.drawer { border-top-color: color-mix(in srgb, var(--line) 70%, transpare
 .zone-card.asleep .icon-btn.power { color: var(--amber); }
 .home-empty button.power-link { background: none; border: 0; padding: 0 2px; color: var(--amber); font: inherit; font-weight: 600; cursor: pointer; }
 .home-empty button.power-link:hover { text-decoration: underline; }
+
+.st-add { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin-top: 12px; }
+.st-add .field { flex: 1 1 180px; margin: 0; }
+.st-add .btn { flex: 0 0 auto; }

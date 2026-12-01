@@ -270,8 +270,20 @@ class _Wol(_aio.DatagramProtocol):
             _aio.get_event_loop().create_task(boot())
 
 
+class _Ssdp(_aio.DatagramProtocol):
+    """Answers an M-SEARCH sent straight to it (Tonearm's 'add by IP address')."""
+    def connection_made(self, t):
+        self.t = t
+
+    def datagram_received(self, data, addr):
+        if power["on"] and data.startswith(b"M-SEARCH"):
+            self.t.sendto((f"HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n"
+                           f"LOCATION: http://127.0.0.1:{PORT}/desc.xml\r\nUSN: uuid:fake-eversolo-a8\r\n\r\n").encode(), addr)
+
+
 async def _side_servers(app):
     loop = _aio.get_event_loop()
+    await loop.create_datagram_endpoint(_Ssdp, local_addr=("0.0.0.0", int(os.environ.get("FAKE_SSDP_PORT", "41900"))))
     s = _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM)
     s.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
     s.setsockopt(_sock.SOL_SOCKET, _sock.SO_BROADCAST, 1)
