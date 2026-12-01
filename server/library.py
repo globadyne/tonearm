@@ -13,6 +13,7 @@ never written to the music files.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import logging
@@ -119,6 +120,7 @@ _ROMAN = re.compile(r"[IVXLC]+")
 _EDITION_RE = re.compile(_EDITION_WORDS, re.I)
 
 
+@functools.lru_cache(maxsize=500_000)
 def _norm(s: str) -> str:
     s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode()
     s = s.lower().replace("&", " and ").replace("+", " and ")
@@ -126,6 +128,7 @@ def _norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", s)
 
 
+@functools.lru_cache(maxsize=500_000)
 def split_edition(title: str) -> tuple[str, str | None]:
     """'Kind of Blue (2008 Remaster) [24-96]' -> ('Kind of Blue', '2008 Remaster · 24-96')."""
     editions = []
@@ -161,6 +164,7 @@ def work_title(versions: list[dict]) -> str:
     return Counter(named).most_common(1)[0][0] if named else ""
 
 
+@functools.lru_cache(maxsize=500_000)
 def _song_key(title: str) -> str | None:
     """A track title for tracklist matching. Remaster notes are dropped; alternate
     takes and other distinct recordings are kept apart from the master take."""
@@ -328,6 +332,15 @@ def work_key(album_artist: str, album: str, mb_rg_id: str | None) -> str:
         return "mb:" + mb_rg_id
     base, _ = split_edition(album)
     return hashlib.sha1(f"{_norm(album_artist)}|{_norm(base)}".encode()).hexdigest()[:16]
+
+
+@functools.lru_cache(maxsize=400_000)
+def _folder_str(path: str) -> str:
+    """album_folder() for a path string, without pathlib (the rebuild asks once per track)."""
+    folder = os.path.dirname(path)
+    if DISC_DIR.match(os.path.basename(folder)):
+        return os.path.dirname(folder)
+    return folder
 
 
 def album_folder(path: Path) -> Path:
@@ -632,6 +645,7 @@ class Library:
         self._migrate()
         self.lock = threading.RLock()
         self._cmp_cache: dict = {}
+        self._built = False         # rebuild_albums has run in this process
         self.scan_state = {"running": False, "scanned": 0, "added": 0,
                            "removed": 0, "errors": 0, "last": None}
 
@@ -733,7 +747,8 @@ class Library:
                     chunk = gone[i:i + 500]
                     self.db.execute(f"DELETE FROM tracks WHERE path IN ({','.join('?' * len(chunk))})", chunk)
                 st["removed"] = len(gone)
-                self.rebuild_albums()
+                if gone or st["added"] or st["errors"] or self.needs_full_scan or not self._built:
+                    self.rebuild_albums()       # nothing changed: the albums are as they were
                 if self.needs_full_scan and not offline:
                     self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                     self.needs_full_scan = False
@@ -769,6 +784,7 @@ class Library:
         rips of the same title stay separate versions.
         """
         db = self.db
+        self._built = True
         with self.lock:
             prev = {r["id"]: r["added"] for r in db.execute("SELECT id, added FROM albums")}
             rows = db.execute("SELECT t.*, a.dr adr FROM tracks t "
@@ -835,7 +851,7 @@ class Library:
                 best = max(ts, key=_format_rank)
                 mb_rg = _mode([t["mb_rg_id"] for t in ts])
                 _, title_edition = split_edition(first["album"])
-                folders = sorted({str(album_folder(Path(t["path"]))) for t in ts})
+                folders = sorted({_folder_str(t["path"]) for t in ts})
                 art_v = self._resolve_art(aid, folders, ts)
                 art_key = aid if art_v else None
                 drs = [t["adr"] for t in ts if t["adr"] is not None]
@@ -986,13 +1002,27 @@ class Library:
                 self.db.execute("UPDATE albums SET work_id=? WHERE id=?", (root, r["id"]))
 
     # ---------- cover art ----------
-    @staticmethod
-    def _folder_sig(folders: list[str]) -> str:
+    _subdirs: dict = {}     # folder -> (its mtime, art subfolders that exist): saves stats on slow shares
+
+    @classmethod
+    def _folder_sig(cls, folders: list[str]) -> str:
         """Cheap change detector: a folder's mtime changes when files are added,
-        removed or renamed in it. One stat per folder instead of listing it."""
+        removed or renamed in it. One stat per folder (plus its Scans/Artwork/
+        Covers subfolders, only where they exist) instead of listing it; on a
+        network share or Unraid's array every avoided stat counts."""
         parts = []
         for f in folders:
-            for d in (f, os.path.join(f, "Scans"), os.path.join(f, "Artwork"), os.path.join(f, "Covers")):
+            try:
+                m = os.stat(f).st_mtime_ns
+            except OSError:
+                continue
+            parts.append(f"{f}:{m}")
+            known = cls._subdirs.get(f)
+            if known is None or known[0] != m:
+                # the folder changed (or first look): find which art subfolders exist
+                subs = [os.path.join(f, d) for d in ("Scans", "Artwork", "Covers") if os.path.isdir(os.path.join(f, d))]
+                cls._subdirs[f] = known = (m, subs)
+            for d in known[1]:
                 try:
                     parts.append(f"{d}:{os.stat(d).st_mtime_ns}")
                 except OSError:
@@ -1117,7 +1147,7 @@ class Library:
         with self.lock:
             return [dict(r) for r in self.db.execute(sql, args)]
 
-    def _album_rows(self, where="", args=(), order="album_artist COLLATE NOCASE", limit=10000):
+    def _album_rows(self, where="", args=(), order="album_artist COLLATE NOCASE", limit=1_000_000):
         return self._q(f"""SELECT a.*, (SELECT COUNT(*) FROM albums b WHERE b.work_id=a.work_id) versions,
             c.preferred FROM albums a LEFT JOIN curation c ON c.album_id=a.id
             {where} ORDER BY {order} LIMIT ?""", (*args, limit))
@@ -1296,11 +1326,26 @@ class Library:
         GROUP BY a2.album_artist ORDER BY COUNT(*) DESC, LENGTH(a2.album_artist) DESC, a2.album_artist LIMIT 1)"""
 
     def artists(self):
-        rows = self._q(f"""SELECT a.artist_key key, {self._ARTIST_NAME} name, COUNT(DISTINCT a.work_id) works,
-            COUNT(*) albums, COUNT(DISTINCT a.album_artist) spellings,
-            (SELECT id FROM albums a3 WHERE a3.artist_key=a.artist_key AND has_art=1 LIMIT 1) art
-            FROM albums a GROUP BY a.artist_key""")
-        return sorted(rows, key=lambda r: (r["name"] or "").lower())
+        """One entry per artist (spellings joined), named by its most used spelling.
+        One pass over the albums: per-artist subqueries took seconds on big libraries."""
+        with self.lock:
+            rows = self.db.execute("SELECT id, artist_key, album_artist, work_id, has_art FROM albums").fetchall()
+        acc: dict = {}
+        for r in rows:
+            a = acc.setdefault(r["artist_key"], {"works": set(), "albums": 0, "names": {}, "art": None})
+            a["works"].add(r["work_id"])
+            a["albums"] += 1
+            n = r["album_artist"]
+            a["names"][n] = a["names"].get(n, 0) + 1
+            if a["art"] is None and r["has_art"]:
+                a["art"] = r["id"]
+        out = []
+        for key, a in acc.items():
+            # most used spelling; ties go to the longer, then alphabetical (as before)
+            name = min(a["names"].items(), key=lambda kv: (-kv[1], -len(kv[0] or ""), kv[0] or ""))[0]
+            out.append({"key": key, "name": name, "works": len(a["works"]), "albums": a["albums"],
+                        "spellings": len(a["names"]), "art": a["art"]})
+        return sorted(out, key=lambda r: (r["name"] or "").lower())
 
     def artist_name(self, key: str) -> str | None:
         r = self._q(f"SELECT {self._ARTIST_NAME} name FROM albums a WHERE a.artist_key=? LIMIT 1", (key,))
