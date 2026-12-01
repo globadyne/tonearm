@@ -953,6 +953,26 @@ async def zone_play(zone_id: str, request: Request):
     return z.to_dict()
 
 
+@app.get("/api/zones/{zone_id}/eversolo")
+def zone_eversolo(zone_id: str):
+    from .zones import power
+    z = _zone(zone_id)
+    if not getattr(z, "eversolo", False):
+        raise HTTPException(404, "Not an Eversolo")
+    return power.screen_settings(z.id)
+
+
+@app.put("/api/zones/{zone_id}/eversolo")
+async def zone_eversolo_set(zone_id: str, request: Request):
+    from .zones import power
+    z = _zone(zone_id)
+    if not getattr(z, "eversolo", False):
+        raise HTTPException(404, "Not an Eversolo")
+    st = power.save_screen_settings(z.id, await request.json())
+    z._screen_on = None            # assert the right state on the next check
+    return st
+
+
 # ---------------- streamers by IP address ----------------
 def _streamer_list():
     from .zones import power

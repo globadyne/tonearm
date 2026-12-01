@@ -212,13 +212,17 @@ class UpnpZone(Zone):
         self.mac: str | None = saved.get("mac")
         self.eversolo = power.is_eversolo(renderer.manufacturer, renderer.model)
         self.power_state: str | None = None      # None (follows online) | waking | turning_off
+        self._screen_on: bool | None = None      # what the Eversolo's display was last told
+        self._screen_track = None
+        self._idle_since: float | None = None
         self._learned = False
         self.rediscover = None                   # set by discovery: look for the renderer now
 
     def to_dict(self) -> dict:
         d = super().to_dict()
         state = self.power_state or ("on" if self.online else "off")
-        d["power"] = {"state": state, "can_on": bool(self.mac), "can_off": self.eversolo and self.online}
+        d["power"] = {"state": state, "can_on": bool(self.mac), "can_off": self.eversolo and self.online,
+                      "eversolo": self.eversolo}
         return d
 
     @property
@@ -271,6 +275,26 @@ class UpnpZone(Zone):
         finally:
             self.power_state = None
             self.notify()
+
+    async def _follow_screen(self):
+        """Eversolo display: on while music plays (re-sent at each new track, which
+        resets its screensaver), off a while after it stops. Off unless chosen."""
+        from . import power
+        st = power.screen_settings(self.id)
+        if not st["screen_follow"]:
+            return
+        if self.state == "playing":
+            self._idle_since = None
+            t = (self.index, self.queue[self.index] if 0 <= self.index < len(self.queue) else None)
+            if self._screen_on is not True or t != self._screen_track:
+                if await power.eversolo_screen(self.r.session, self.ip, True):
+                    self._screen_on, self._screen_track = True, t
+        else:
+            if self._idle_since is None:
+                self._idle_since = time.monotonic()
+            if self._screen_on is not False and time.monotonic() - self._idle_since >= st["screen_off_delay"]:
+                if await power.eversolo_screen(self.r.session, self.ip, False):
+                    self._screen_on = False
 
     async def _answers(self) -> bool:
         try:
@@ -640,6 +664,8 @@ class UpnpZone(Zone):
                     await asyncio.sleep(4.0)        # switched off: look less often
                 continue
             await self._reconcile(info.get("CurrentTransportState"), pos)
+            if self.eversolo:
+                await self._follow_screen()
 
     async def _reconcile(self, tstate: str | None, pos: dict):
         changed = False

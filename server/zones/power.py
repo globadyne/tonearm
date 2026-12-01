@@ -218,3 +218,44 @@ def valid_ip(ip: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+# ---------------- Eversolo screen: on with the music, off after a pause ----------------
+_SCREEN = config.DATA_DIR / "eversolo.json"
+SCREEN_DEFAULTS = {"screen_follow": False, "screen_off_delay": 30}
+
+
+def screen_settings(zone_id: str) -> dict:
+    with _lock:
+        try:
+            return {**SCREEN_DEFAULTS, **json.loads(_SCREEN.read_text()).get(zone_id, {})}
+        except Exception:
+            return dict(SCREEN_DEFAULTS)
+
+
+def save_screen_settings(zone_id: str, patch: dict) -> dict:
+    clean = {}
+    if "screen_follow" in patch:
+        clean["screen_follow"] = bool(patch["screen_follow"])
+    if "screen_off_delay" in patch:
+        clean["screen_off_delay"] = max(0, min(3600, int(float(patch["screen_off_delay"] or 0))))
+    with _lock:
+        try:
+            data = json.loads(_SCREEN.read_text())
+        except Exception:
+            data = {}
+        data[zone_id] = {**SCREEN_DEFAULTS, **data.get(zone_id, {}), **clean}
+        _SCREEN.write_text(json.dumps(data, indent=1))
+        return data[zone_id]
+
+
+async def eversolo_screen(session, ip: str, on: bool) -> bool:
+    """The Eversolo's display on or off (the remote-control key its app sends)."""
+    import aiohttp
+    key = "Key.Screen.ON" if on else "Key.Screen.OFF"
+    try:
+        async with session.get(f"http://{ip}:{EVERSOLO_PORT}/ZidooControlCenter/RemoteControl/sendkey?key={key}",
+                               timeout=aiohttp.ClientTimeout(total=4)) as r:
+            return r.status < 400
+    except Exception:
+        return False

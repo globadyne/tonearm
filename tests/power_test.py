@@ -81,6 +81,29 @@ check(f"... then it wakes and plays ({t:.0f} s)" if t else "... then it wakes an
       t is not None and get(F + "/log")["power"]["wakes"] > wakes0, z and (z["state"], z["power"], z.get("error")))
 send(f"/api/zones/{zone()['id']}/control", {"action": "stop"})
 
+if not after_restart:
+    # Eversolo screen: on with the music (and at each track), off a while after it stops
+    zid = zone()["id"]
+    req = urllib.request.Request(B + f"/api/zones/{zid}/eversolo", data=json.dumps({"screen_follow": True, "screen_off_delay": 2}).encode(),
+                                 method="PUT", headers={"content-type": "application/json"})
+    json.load(urllib.request.urlopen(req))
+    keys = lambda: [e[1] for e in get(F + "/log")["log"] if e and e[0] == "key"]
+    k0 = len(keys())
+    send(f"/api/zones/{zid}/play", {"album_id": alb["id"]})
+    wait(lambda z: z["state"] == "playing", 15)
+    time.sleep(2)
+    on = keys()[k0:]
+    check("Screen turned on when music started", "Key.Screen.ON" in on, on)
+    send(f"/api/zones/{zid}/control", {"action": "next"})
+    time.sleep(3)
+    check("... and the ON is re-sent at the next track (keeps its screensaver away)", keys()[k0:].count("Key.Screen.ON") >= 2, keys()[k0:])
+    send(f"/api/zones/{zid}/control", {"action": "pause"})
+    time.sleep(1)
+    check("Screen stays on right after pausing", "Key.Screen.OFF" not in keys()[k0:], keys()[k0:])
+    time.sleep(4)
+    check("Screen off after the set delay", keys()[k0:][-1] == "Key.Screen.OFF", keys()[k0:])
+    send(f"/api/zones/{zid}/control", {"action": "stop"})
+
 if after_restart:
     # forgetting needs it off
     zid = zone()["id"]

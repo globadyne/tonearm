@@ -292,6 +292,11 @@ async def _side_servers(app):
     ctrl = web.Application()
     ctrl.router.add_get("/ControlCenter/getModel", ctrl_model)
     ctrl.router.add_get("/ZidooMusicControl/v2/setPowerOption", ctrl_power)
+
+    async def sendkey(request):
+        log.append(("key", request.query.get("key")))
+        return web.json_response({"status": 200})
+    ctrl.router.add_get("/ZidooControlCenter/RemoteControl/sendkey", sendkey)
     runner = web.AppRunner(ctrl)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("FAKE_CTRL_PORT", "9529"))).start()

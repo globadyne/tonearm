@@ -752,3 +752,4 @@ details.drawer { border-top-color: color-mix(in srgb, var(--line) 70%, transpare
 .st-add { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin-top: 12px; }
 .st-add .field { flex: 1 1 180px; margin: 0; }
 .st-add .btn { flex: 0 0 auto; }
+.zone-card .icon-btn.power.armed { color: #fff; background: var(--rose); }

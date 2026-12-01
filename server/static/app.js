@@ -685,7 +685,18 @@ async function zonePower(id, action) {
   } catch (e) { toast(e.message); }
 }
 function bindZoneCards(root, rerender) {
-  root.querySelectorAll("[data-zpow]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); zonePower(b.dataset.zpow, b.dataset.pact).then(rerender); });
+  root.querySelectorAll("[data-zpow]").forEach((b) => b.onclick = (e) => {
+    e.stopPropagation();
+    // turning off takes two taps: the first arms the button for four seconds
+    if (b.dataset.pact === "off" && !b.classList.contains("armed")) {
+      b.classList.add("armed");
+      b.title = "Tap again to turn off";
+      toast(`Tap the power button again to turn off ${S.zones[b.dataset.zpow]?.name || "the streamer"}`);
+      setTimeout(() => { b.classList.remove("armed"); b.title = "Turn off"; }, 4000);
+      return;
+    }
+    zonePower(b.dataset.zpow, b.dataset.pact).then(rerender);
+  });
   root.querySelectorAll("[data-zc]").forEach((b) => b.onclick = () => zoneControl(b.dataset.zc, b.dataset.act));
   root.querySelectorAll("[data-zvol]").forEach((r) => r.onchange = () => zoneControl(r.dataset.zvol, "volume_display", +r.value));
   root.querySelectorAll("[data-zsel]").forEach((b) => b.onclick = () => {
@@ -1523,6 +1534,28 @@ async function renderAppServer() {
 }
 window.addEventListener("pywebviewready", () => { if (location.hash.startsWith("#/settings")) renderAppServer(); });
 
+/* Eversolo: its display follows the music; power on/off */
+async function renderEversolo(el, z) {
+  if (!z) return;
+  const st = await api(`/api/zones/${encodeURIComponent(z.id)}/eversolo`).catch(() => null);
+  if (!st) return;
+  el.innerHTML = `<details class="drawer dsp"><summary><span class="d-title">Eversolo screen and power</span>
+      <span class="d-sum">${st.screen_follow ? `Screen follows the music, off after ${st.screen_off_delay} s` : "Screen: left alone"}</span></summary>
+    <form class="dsp-form" onsubmit="return false">
+      <label class="check"><input type="checkbox" name="screen_follow" ${st.screen_follow ? "checked" : ""}> Turn the screen on when music plays, and off when it stops</label>
+      <label class="field">Screen off after (seconds)<input type="number" name="screen_off_delay" min="0" max="3600" step="5" value="${st.screen_off_delay}"></label>
+      <p class="faint small">While music plays, the screen is woken again at every track, so the Eversolo's own screensaver doesn't cut in mid-album.</p>
+      <p class="faint small">Power: Tonearm turns ${esc(z.name)} off with its own power-off command, and on with Wake-on-LAN${z.power?.can_on ? "" : " (once it has seen it switched on, to learn its address)"}. Wake-on-LAN works over the Eversolo's <b>wired</b> network port only; on Wi-Fi it has to be switched on by hand.</p>
+    </form></details>`;
+  const f = el.querySelector("form");
+  const save = async () => {
+    try { await api(`/api/zones/${encodeURIComponent(z.id)}/eversolo`, { method: "PUT", body: { screen_follow: f.screen_follow.checked, screen_off_delay: +f.screen_off_delay.value } }); toast("Saved"); }
+    catch (e) { toast(e.message); }
+  };
+  f.screen_follow.onchange = save;
+  f.screen_off_delay.onchange = save;
+}
+
 /* Streamers by IP address: for other subnets, blocked discovery, or to give a MAC for turning one on */
 async function renderStreamers(el, list) {
   if (!el) return;
@@ -1612,7 +1645,8 @@ async function renderSettings() {
           <select data-agent-dev="${esc(z.id)}">${z.details.devices.map((d) => `<option value="${esc(d.id)}" ${d.id === z.details.device ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select></label>` : ""}
         ${z.kind === "agent" || (z.kind === "upnp" && z.native_dsd) ? `<div class="dsp-panel" data-dsp-zone="${esc(z.id)}"></div>` : ""}
         ${z.kind === "agent" || z.kind === "upnp" ? `<div class="dsp-panel" data-eq-zone="${esc(z.id)}"></div>` : ""}
-        ${z.vol ? `<div class="dsp-panel" data-vol-zone="${esc(z.id)}"></div>` : ""}</span></li>`).join("")}</ul>` : ""}
+        ${z.vol ? `<div class="dsp-panel" data-vol-zone="${esc(z.id)}"></div>` : ""}
+        ${z.power?.eversolo ? `<div class="dsp-panel" data-ev-zone="${esc(z.id)}"></div>` : ""}</span></li>`).join("")}</ul>` : ""}
     <p class="muted" style="margin-top:10px">Streamers and Apple TVs are found automatically; Windows and Mac players and phones join when Tonearm runs on them.</p>
 
     <h2>Streamers by IP address</h2>
@@ -1630,6 +1664,7 @@ async function renderSettings() {
     try { await saveFolders(keep); toast("Folder removed from the library"); renderSettings(); } catch (e) { toast(e.message); }
   });
   renderStreamers($("#streamers"));
+  view.querySelectorAll("[data-ev-zone]").forEach((el) => renderEversolo(el, S.zones[el.dataset.evZone]));
   view.querySelectorAll("[data-dsp-zone]").forEach((el) => renderDsp(el, S.zones[el.dataset.dspZone]));
   view.querySelectorAll("[data-eq-zone]").forEach((el) => renderEq(el, S.zones[el.dataset.eqZone]));
   view.querySelectorAll("[data-vol-zone]").forEach((el) => renderVolumePanel(el, S.zones[el.dataset.volZone]));
