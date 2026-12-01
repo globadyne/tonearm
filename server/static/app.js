@@ -1674,6 +1674,7 @@ async function renderAppServer() {
     <div class="actions"><button class="btn" id="app-server-change">Change library server…</button></div>`;
   $("#app-server-change").onclick = async () => {
     const r = await window.pywebview.api.choose_server();
+    if (r?.go) { location.href = r.go; return; }      // the new library server
     if (r) renderAppServer();
   };
 }

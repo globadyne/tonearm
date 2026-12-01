@@ -83,31 +83,80 @@ def _my_addresses() -> set[str]:
 
 
 def find_servers(timeout: float = 1.5) -> list[dict]:
-    """Tonearm servers on other computers on the network (a NAS, a Linux box…)."""
+    """Tonearm servers on other computers on the network (a NAS, Unraid, a Linux box…).
+
+    Two ways at once, since either can be blocked: Bonjour (_tonearm._tcp, which
+    macOS allows once Tonearm has Local Network permission) and a 'TONEARM?' UDP
+    question, sent to the whole network and to this computer's own subnet (Macs
+    with several network connections may not route the general broadcast)."""
     mine = _my_addresses()
     found: dict[str, dict] = {}
+
+    def add(ip: str, port, name):
+        if ip and ip not in mine:
+            url = f"http://{ip}:{port or 8686}"
+            found.setdefault(url, {"name": name or ip, "url": url})
+
+    # Bonjour
+    zc = None
+    try:
+        from zeroconf import ServiceBrowser, Zeroconf
+
+        class _L:
+            def add_service(self, z, t, n):
+                info = z.get_service_info(t, n, timeout=1000)
+                if info:
+                    name = n.replace("._tonearm._tcp.local.", "").replace("Tonearm on ", "")
+                    for a in info.parsed_addresses():
+                        if ":" not in a:
+                            add(a, info.port, name)
+
+            def update_service(self, *a):
+                pass
+
+            def remove_service(self, *a):
+                pass
+
+        zc = Zeroconf()
+        ServiceBrowser(zc, "_tonearm._tcp.local.", _L())
+    except Exception as e:
+        print("Bonjour search unavailable:", e)
+
+    # UDP question
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     s.settimeout(0.3)
+    targets = {"255.255.255.255"}
+    for ip in mine:
+        if not ip.startswith("127.") and ip.count(".") == 3:
+            targets.add(".".join(ip.split(".")[:3]) + ".255")        # this subnet (/24, the home norm)
     try:
-        s.sendto(b"TONEARM?", ("255.255.255.255", DISCOVERY_PORT))
         t0 = time.time()
+        for t in targets:
+            try:
+                s.sendto(b"TONEARM?", (t, DISCOVERY_PORT))
+            except OSError as e:
+                print(f"discovery to {t} failed: {e}")                # macOS: Local Network permission
         while time.time() - t0 < timeout:
             try:
                 data, addr = s.recvfrom(2048)
             except socket.timeout:
                 continue
+            except OSError:
+                break
             try:
                 info = json.loads(data)
             except ValueError:
                 continue
-            if info.get("tonearm") and addr[0] not in mine:
-                url = f"http://{addr[0]}:{info.get('port', 8686)}"
-                found[url] = {"name": info.get("name") or addr[0], "url": url}
-    except OSError:
-        pass
+            if info.get("tonearm"):
+                add(addr[0], info.get("port"), info.get("name"))
     finally:
         s.close()
+        if zc is not None:
+            try:
+                zc.close()
+            except Exception:
+                pass
     return list(found.values())
 
 
@@ -202,10 +251,12 @@ def run_window():
             cmd = [sys.executable, mode] if FROZEN else [sys.executable, str(Path(__file__).resolve()), mode]
             subprocess.run(cmd, cwd=str(HERE), creationflags=NO_WINDOW if os.name == "nt" else 0)
             after = load_cfg().get("server", "local")
+            info = self.app_info()
             if after != before:
+                # the page goes there itself (calling into the window from here can deadlock);
                 # the menu-bar/tray app sees the change and restarts the player for the new server
-                self._win.load_url(server_url())
-            return self.app_info()
+                info["go"] = server_url()
+            return info
 
     api = WindowApi()
     win = webview.create_window("Tonearm", server_url(), width=1320, height=860, min_size=(900, 600),
@@ -213,6 +264,8 @@ def run_window():
     api._win = win
     # a persistent profile keeps your theme and zone choice between launches
     webview.start(private_mode=False, storage_path=str(DATA / "window"))
+    sys.stdout.flush()
+    os._exit(0)          # the window is closed: don't wait on stray threads (that hung on macOS)
 
 
 def _mac_dock_icon():
@@ -295,16 +348,26 @@ def run_chooser():
             cfg = load_cfg()
             cfg["server"] = value
             save_cfg(cfg)
-            self._win.destroy()
+            self._close()
             return ""
 
         def cancel(self):
-            self._win.destroy()
+            self._close()
+
+        def _close(self):
+            # closing the window from inside the page's own call left pywebview waiting
+            # for an answer that could never arrive, and the app hung on exit: close
+            # it a moment later, from a thread of its own
+            t = threading.Timer(0.2, self._win.destroy)
+            t.daemon = True
+            t.start()
 
     api = Api()
     api._win = webview.create_window("Tonearm: Library server", html=CHOOSER_HTML, js_api=api,
                                     width=520, height=560, resizable=False, background_color="#1c1713")
     webview.start()
+    sys.stdout.flush()
+    os._exit(0)          # never linger after the window is gone (stray threads)
 
 
 def focus_window() -> bool:
