@@ -121,6 +121,11 @@ def trim(b, unit, idle=b"\0", min_run=64):
     """The audio without silence (or DSD idle): at both ends, and any run of at least
     min_run silent frames inside (a slow test machine can starve both players
     briefly; that's timing, not what the player does with the samples)."""
+    if idle == b"\0":
+        # a PCM recording can start with a block of the previous DSD device's idle pattern
+        rest = b.lstrip(b"\x69")
+        if len(b) - len(rest) >= 1024:
+            b = rest
     a = np.frombuffer(b, np.uint8)
     frames = a[: len(a) // unit * unit].reshape(-1, unit)
     pad = np.frombuffer(idle * unit, np.uint8)
