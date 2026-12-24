@@ -20,7 +20,7 @@ import threading
 from functools import lru_cache
 from pathlib import Path
 
-from . import config
+from . import config, cue
 
 log = logging.getLogger("tonearm.dsp")
 
@@ -199,12 +199,10 @@ class Engine:
             left -= len(data)
             yield data
 
-    async def feed(self, path: str, start: float = 0.0, src_rate: int | None = None, src_ch: int | None = None):
+    async def feed(self, track: dict, start: float = 0.0, src_rate: int | None = None, src_ch: int | None = None):
         """Decode one track into the engine (called by the writer, in order)."""
         args = [config.FFMPEG, "-nostdin", "-v", "error"]
-        if start > 0:
-            args += ["-ss", f"{start:.3f}"]
-        args += ["-i", path, "-map", "0:a:0", "-ac", str(self.channels)]
+        args += cue.source_args(track, start) + ["-map", "0:a:0", "-ac", str(self.channels)]
         filters = []
         if src_ch == 1 and self.channels == 2:
             filters.append("pan=stereo|c0=c0|c1=c0")                  # mono to both channels at its own level

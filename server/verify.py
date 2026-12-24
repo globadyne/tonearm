@@ -43,7 +43,7 @@ class SegmentCheck:
         self.result: bool | None = None       # None until the player's first checksum arrives
         self.file_ok: bool | None = None      # against the FLAC's own MD5
         self._want = self._md5 = None
-        if (whole and fmt.kind == "pcm" and fmt.bits in (16, 20, 24) and (track.get("channels") or 0) == fmt.channels
+        if (whole and track.get("cue_end") is None and fmt.kind == "pcm" and fmt.bits in (16, 20, 24) and (track.get("channels") or 0) == fmt.channels
                 and fmt.bits == (track.get("bit_depth") or 0) and fmt.rate == track.get("sample_rate")):
             self._want = flac_md5(track["path"])
             self._md5 = hashlib.md5() if self._want else None

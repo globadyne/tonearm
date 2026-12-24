@@ -23,6 +23,7 @@ from pathlib import Path
 
 import aiohttp
 
+from .. import cue
 from .base import Zone
 
 log = logging.getLogger("tonearm.upnp")
@@ -324,7 +325,7 @@ class UpnpZone(Zone):
     # ----- URLs & metadata -----
     def _delivery(self, track: dict) -> tuple[str, str, bool]:
         """(url path, mime, transcoded?) for a track on this renderer."""
-        ext = Path(track["path"]).suffix.lower()
+        ext = cue.ext(track)
         mimes = MIME.get(ext, ["application/octet-stream"])
         dst = track.get("codec") == "DST"
         mime = None if dst else self.r.accepts(mimes)
@@ -390,7 +391,7 @@ class UpnpZone(Zone):
         attrs = f'protocolInfo="http-get:*:{mime}:{DLNA_FLAGS}" duration="{_hms(track.get("duration") or 0)}.000"'
         up = "/up/" in uri
         kind = "wav" if ".wav?" in uri else "dff"
-        size = track.get("size")
+        size = None if cue.is_cue(track) else track.get("size")
         if up:
             from .. import dsp, upstream
             s = dsp.settings(self.id)
@@ -447,6 +448,9 @@ class UpnpZone(Zone):
             return {"source": label, "steps": ["Decode to 64-bit float", f"EQ: {eqmod.describe(eqmod.settings(self.id))}",
                                                "TPDF dither to 24 bit", "Sent as WAV at the file's own rate"],
                     "output": f"{self.name} · PCM 24/{(track.get('sample_rate') or 0) / 1000:g}", "quality": "eq"}
+        if not transcoded and cue.is_cue(track):
+            return {"source": label, "steps": ["Track cut out of the album file (CUE), samples unchanged", "Sent as FLAC"],
+                    "output": f"{self.name} · FLAC", "quality": "bit-perfect"}
         if not transcoded:
             return {"source": label, "steps": ["Original file streamed untouched"],
                     "output": f"{self.name} decodes natively", "quality": "bit-perfect"}

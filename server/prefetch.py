@@ -85,13 +85,21 @@ class FileCache:
 cache = FileCache(config.RAM_CACHE_MB)
 
 
+cut_ahead = None     # set by the server: cuts upcoming CUE tracks out of their album file
+
+
 def warm(zone, ahead: int = 2):
     """Prefetch the current and next `ahead` tracks of a zone's queue."""
+    if cut_ahead and zone.kind == "upnp":
+        try:
+            cut_ahead([zone.track_at(i) for i in range(zone.index, zone.index + 1 + ahead)])
+        except RuntimeError:
+            pass                    # not on the server's event loop
     if config.RAM_CACHE_MB <= 0:
         return
     paths = []
     for i in range(zone.index, min(zone.index + 1 + ahead, len(zone.queue))):
         t = zone.track_at(i)
-        if t:
+        if t and t.get("cue_end") is None:      # not a whole album image for one track
             paths.append(t["path"])
     cache.prefetch(paths)

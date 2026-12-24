@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Callable
 
-from . import config, dsd
+from . import config, cue, dsd
 from . import dsp as dspmod
 
 log = logging.getLogger("tonearm.stream")
@@ -180,12 +180,10 @@ def mono_to_stereo(src_ch, out_ch) -> str | None:
     return "pan=stereo|c0=c0|c1=c0" if src_ch == 1 and out_ch == 2 else None
 
 
-async def _ffmpeg_pcm(path: str, fmt: Format, start: float, mode: str, convert: bool = False,
+async def _ffmpeg_pcm(track: dict, fmt: Format, start: float, mode: str, convert: bool = False,
                       src_ch: int | None = None, src_rate: int | None = None) -> AsyncIterator[bytes]:
     args = [config.FFMPEG, "-nostdin", "-v", "error"]
-    if start > 0:
-        args += ["-ss", f"{start:.3f}"]
-    args += ["-i", path, "-map", "0:a:0"]
+    args += cue.source_args(track, start) + ["-map", "0:a:0"]
     afilter = []
     if mode == "airplay":
         afilter.append(config.resample_filter(44100, dither=True) if src_rate == 44100
@@ -218,7 +216,7 @@ async def _ffmpeg_pcm(path: str, fmt: Format, start: float, mode: str, convert: 
         await proc.wait()
         if proc.returncode not in (0, None):
             err = (await proc.stderr.read()).decode(errors="ignore")[-300:]
-            log.warning("ffmpeg %s exited %s: %s", path, proc.returncode, err)
+            log.warning("ffmpeg %s exited %s: %s", track["path"], proc.returncode, err)
     finally:
         if proc.returncode is None:
             proc.kill()
@@ -366,7 +364,7 @@ class Program:
                     eng.tracks[j] = rec
                     before = eng.frames_in
 
-                    feed = asyncio.create_task(eng.feed(t["path"], st, t.get("sample_rate"), t.get("channels")))
+                    feed = asyncio.create_task(eng.feed(t, st, t.get("sample_rate"), t.get("channels")))
                     try:
                         while not feed.done():
                             await asyncio.sleep(0.05)
@@ -446,7 +444,7 @@ class Program:
             elif fmt.kind == "dop":
                 chunks = _dop(track["path"], fmt, start, self.encoder)
             else:
-                chunks = _ffmpeg_pcm(track["path"], fmt, start, self.mode,
+                chunks = _ffmpeg_pcm(track, fmt, start, self.mode,
                                      convert=self.mode == "native" and sp.quality == "converted",
                                      src_ch=track.get("channels"), src_rate=track.get("sample_rate"))
             yield Segment(i, track, fmt, sp, start, chunks)

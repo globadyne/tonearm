@@ -43,7 +43,7 @@ def open_scaled(data: bytes, max_side: int) -> "Image.Image":
         img.draft("RGB", (max_side, max_side))
     return img.convert("RGB")
 
-from . import config
+from . import config, cue
 
 log = logging.getLogger("tonearm.library")
 
@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     duration REAL,
     codec TEXT, sample_rate INTEGER, bit_depth INTEGER, channels INTEGER,
     is_dsd INTEGER DEFAULT 0, bitrate INTEGER, md5 TEXT,
-    mastered_by TEXT, chunk TEXT
+    mastered_by TEXT, chunk TEXT,
+    cue_start INTEGER, cue_end INTEGER, cue_sig TEXT    -- a track inside a bigger file, in samples (server/cue.py)
 );
 CREATE INDEX IF NOT EXISTS tracks_album ON tracks(album_id);
 CREATE TABLE IF NOT EXISTS albums (
@@ -98,7 +99,7 @@ CREATE TABLE IF NOT EXISTS curation (
 );
 """
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 COVER_NAMES = ["cover", "folder", "front", "album", "albumart"]
 DISC_DIR = re.compile(r"^(cd|disc|disk|side|lp|sacd)[\s_-]*\w{0,3}$", re.I)
 
@@ -488,7 +489,7 @@ def read_tags(path: Path) -> dict:
         "mastered_by": g("mastering", "masteredby", "mastered by", "masteringengineer",
                          "mastering engineer") or _txxx(raw, "MASTERING")
                        or _txxx(raw, "MASTERED BY") or _txxx(raw, "MASTERINGENGINEER"),
-        "_mutagen": f,
+        "_mutagen": f, "_cuesheet": _first(raw, "cuesheet", "Cuesheet", "CUESHEET"),
     }
 
 
@@ -686,11 +687,14 @@ class Library:
         full = full or self.needs_full_scan
         try:
             with self.lock:
-                known = {r["path"]: (r["mtime"], r["size"]) for r in
-                         self.db.execute("SELECT path, mtime, size FROM tracks")}
+                known, keys = {}, {}        # audio file -> its state; -> its rows (several with a cue sheet)
+                for r in self.db.execute("SELECT path, mtime, size, cue_sig FROM tracks"):
+                    f = cue.real_path(r["path"]) if r["cue_sig"] else r["path"]
+                    known[f] = r["cue_sig"] or (r["mtime"], r["size"])
+                    keys.setdefault(f, []).append(r["path"])
             seen: set[str] = set()
             offline: list[str] = []
-            todo: list[tuple[Path, os.stat_result]] = []
+            todo: list[tuple] = []
             for root in config.MUSIC_DIRS:
                 if not root.exists() or not any(True for _ in os.scandir(root)):
                     log.warning("music folder missing or empty, keeping its tracks: %s", root)
@@ -698,28 +702,44 @@ class Library:
                     continue
                 for dirpath, _dirs, files in os.walk(root, followlinks=True):
                     folder = Path(dirpath)
+                    sheets = cue.folder_sheets(dirpath, files)
                     for name in files:
                         if name.startswith("._") or os.path.splitext(name)[1].lower() not in config.AUDIO_EXTS:
                             continue
                         p = folder / name
                         sp = str(p)
-                        seen.add(sp)
+                        seen.update(keys.get(sp, ()))
                         st["scanned"] += 1
                         try:
                             stat = p.stat()
                         except OSError:
                             continue
-                        if full or known.get(sp) != (stat.st_mtime, stat.st_size):
-                            todo.append((p, stat))
+                        sheet = sheets.get(name)
+                        was = known.get(sp)
+                        base = f"{stat.st_mtime}|{stat.st_size}|"
+                        same = was in (base + sheet[2], base + sheet[2] + "|unused") if sheet else \
+                            was in ((stat.st_mtime, stat.st_size), base + "embedded")
+                        if full or not same:
+                            todo.append((p, stat, sheet))
             st["pending"] = len(todo)
             st["phase"], st["read_started"] = "reading", time.time()
 
             def read(item):
-                p, stat = item
+                p, stat, sheet = item
                 try:
                     t = read_tags(p)
                     t.pop("_mutagen", None)
-                    return p, stat, t, None
+                    inside = t.pop("_cuesheet", None)
+                    sig = f"{stat.st_mtime}|{stat.st_size}|"
+                    if sheet:
+                        rows, sig = cue.split(p, t, sheet[0], sheet[1]), sig + sheet[2]
+                    else:
+                        rows, sig = cue.split(p, t, cue.parse(inside)) if inside else [], sig + "embedded"
+                    if rows:
+                        return p, stat, [(k, dict(r, cue_sig=sig)) for k, r in rows], None
+                    # a sheet that doesn't fit is remembered, so it isn't tried at every scan
+                    return p, stat, [(str(p), dict(t, cue_start=None, cue_end=None,
+                                                   cue_sig=sig + "|unused" if sheet else None))], None
                 except Exception as e:
                     return p, stat, None, e
 
@@ -732,7 +752,10 @@ class Library:
                         st["errors"] += 1
                         log.info("skip %s: %s", p, err)
                         continue
-                    self._store_track(p, stat, t)
+                    seen.difference_update(keys.get(str(p), ()))
+                    for k, row in t:
+                        self._store_track(p, stat, row, k)
+                        seen.add(k)
                     st["added"] += 1
                     batch += 1
                     if batch >= 500:
@@ -740,7 +763,7 @@ class Library:
                             self.db.commit()
                         batch = 0
             st["phase"] = "organising"
-            gone = [p for p in known if p not in seen
+            gone = [p for ks in keys.values() for p in ks if p not in seen
                     and not any(p.startswith(o.rstrip(os.sep) + os.sep) for o in offline)]
             with self.lock:
                 for i in range(0, len(gone), 500):
@@ -761,12 +784,16 @@ class Library:
         log.info("scan done: %s", {k: v for k, v in st.items() if k != "offline"})
         return st
 
-    def _store_track(self, p: Path, stat, t: dict):
+    def _store_track(self, p: Path, stat, t: dict, key: str | None = None):
         folder = album_folder(p)
         # A "chunk" is the part of an album found in one folder. Albums are
         # assembled from chunks in rebuild_albums(); album_id is provisional here.
         aid = album_key(folder, t["album_artist"], t["album"])
-        t.update(path=str(p), mtime=stat.st_mtime, size=stat.st_size, album_id=aid, chunk=aid)
+        mtime = stat.st_mtime
+        if t.get("cue_end") is not None:
+            # an edited cue sheet changes the track too: its waveform has to be made again
+            mtime += (t["cue_start"] * 31 + t["cue_end"]) % 1_000_000 / 1e6
+        t.update(path=key or str(p), mtime=mtime, size=stat.st_size, album_id=aid, chunk=aid)
         cols = ",".join(t.keys())
         with self.lock:
             self.db.execute(
@@ -1054,7 +1081,7 @@ class Library:
         files = list_art_files(folders)
         by_src = {f["source"]: f for f in files + self._fetched_art(album_id)}
         first = min(tracks, key=lambda t: ((t["disc_no"] or 1), (t["track_no"] or 999)))
-        emb_src = f"embedded:{first['path']}"
+        emb_src = f"embedded:{cue.real_path(first['path'])}"
         source = sig = None
         if chosen and chosen.startswith("file:") and chosen in by_src:
             source, sig = chosen, by_src[chosen]["sig"]
@@ -1251,6 +1278,8 @@ class Library:
             ORDER BY {order}{f' LIMIT {int(limit)}' if limit else ''}""", args)
         for t in rows:
             t["format"] = format_label(t)
+            if t["cue_end"] is not None:
+                t["path"] = cue.real_path(t["path"])
         return rows
 
     def versions(self, work_id, reference: str | None = None):
@@ -1489,9 +1518,13 @@ class Library:
 
     # ---------- analysis storage ----------
     def pending_analysis(self, limit=50):
-        return self._q("""SELECT t.id, t.path, t.mtime, t.is_dsd, t.codec FROM tracks t
-            LEFT JOIN analysis a ON a.track_id=t.id
+        rows = self._q("""SELECT t.id, t.path, t.mtime, t.is_dsd, t.codec, t.sample_rate, t.cue_start, t.cue_end
+            FROM tracks t LEFT JOIN analysis a ON a.track_id=t.id
             WHERE a.track_id IS NULL OR a.mtime <> t.mtime OR a.env IS NULL LIMIT ?""", (limit,))
+        for t in rows:
+            if t["cue_end"] is not None:
+                t["path"] = cue.real_path(t["path"])
+        return rows
 
     def analysis_counts(self) -> tuple[int, int]:
         """(tracks still to analyse, all tracks)."""

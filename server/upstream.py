@@ -25,7 +25,7 @@ import math
 import logging
 import struct
 
-from . import config
+from . import config, cue
 from . import dsp as dspmod
 
 log = logging.getLogger("tonearm.upstream")
@@ -38,21 +38,9 @@ def _ctx_frames(rate: int, grid: int) -> int:
     return max(grid, int(rate * CONTEXT_S) // grid * grid)
 
 
-def _frames_sync(path: str, rate: int) -> int:
-    import mutagen
-    f = mutagen.File(path)
-    info = getattr(f, "info", None)
-    if info is None:
-        raise RuntimeError(f"can't read the length of {path}")
-    n = getattr(info, "total_samples", None)          # FLAC states it exactly
-    if n and getattr(info, "sample_rate", rate) == rate:
-        return int(n)
-    return round(info.length * rate)
-
-
-async def exact_frames(path: str, rate: int) -> int:
-    """The source's sample count (exact for FLAC, from the stated length otherwise)."""
-    return await asyncio.to_thread(_frames_sync, path, rate)
+async def exact_frames(track: dict) -> int:
+    """The source's sample count (exact for FLAC and cue tracks, else from the stated length)."""
+    return await asyncio.to_thread(cue.frames, track)
 
 
 def _grid(rate: int, dsd: int) -> int:
@@ -136,20 +124,16 @@ def _adjacent(a: dict | None, b: dict | None) -> bool:
 
 async def plan(track: dict, prev: dict | None, nxt: dict | None, s: dict, eq: str | None = None,
                kind: str = "dff") -> Plan:
-    frames = await exact_frames(track["path"], track["sample_rate"])
+    frames = await exact_frames(track)
     prev = prev if _adjacent(prev, track) else None
     nxt = nxt if _adjacent(track, nxt) else None
-    prev_frames = await exact_frames(prev["path"], prev["sample_rate"]) if prev else 0
+    prev_frames = await exact_frames(prev) if prev else 0
     return Plan(track, prev, nxt, s, frames, prev_frames, eq, kind)
 
 
-async def _decode(path: str, rate: int, ch: int, start: float | None = None, duration: float | None = None):
+async def _decode(track: dict, rate: int, ch: int, start: float | None = None, duration: float | None = None):
     args = [config.FFMPEG, "-nostdin", "-v", "error"]
-    if start is not None:
-        args += ["-ss", f"{start:.6f}"]
-    args += ["-i", path]
-    if duration is not None:
-        args += ["-t", f"{duration:.6f}"]
+    args += cue.source_args(track, start or 0.0, duration)
     args += ["-map", "0:a:0", "-ac", str(ch), "-ar", str(rate), "-c:a", "pcm_f64le", "-f", "f64le", "-"]
     return await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
 
@@ -188,7 +172,7 @@ async def _produce(p: Plan, start_byte: int = 0, end_byte: int | None = None):
                 ctx_src, ctx_from = p.prev, p.prev_frames - pre
             data = b""
             if ctx_src is not None:
-                dec = await _decode(ctx_src["path"], p.rate, p.ch, start=max(0, ctx_from) / p.rate)
+                dec = await _decode(ctx_src, p.rate, p.ch, start=max(0, ctx_from) / p.rate)
                 need = pre * frame
                 while len(data) < need:
                     chunk = await dec.stdout.read(need - len(data))
@@ -204,7 +188,7 @@ async def _produce(p: Plan, start_byte: int = 0, end_byte: int | None = None):
             w.write(data)
             # the track itself (from the seek point), exactly p.frames - src_start frames
             left = (p.frames - src_start) * frame
-            dec = await _decode(p.track["path"], p.rate, p.ch, start=src_start / p.rate if src_start else None)
+            dec = await _decode(p.track, p.rate, p.ch, start=src_start / p.rate if src_start else None)
             while left > 0:
                 chunk = await dec.stdout.read(min(1 << 18, left))
                 if not chunk:
@@ -222,7 +206,7 @@ async def _produce(p: Plan, start_byte: int = 0, end_byte: int | None = None):
             # context after: start of the next track
             data = b""
             if p.next:
-                dec = await _decode(p.next["path"], p.rate, p.ch, duration=pre / p.rate + 0.01)
+                dec = await _decode(p.next, p.rate, p.ch, duration=pre / p.rate + 0.01)
                 need = pre * frame
                 while len(data) < need:
                     chunk = await dec.stdout.read(need - len(data))
@@ -286,7 +270,7 @@ def wanted(track: dict, s: dict) -> bool:
 
 def size_sync(track: dict, s: dict, kind: str = "dff") -> int:
     """The file's exact size, for the renderer's metadata (reads only the file header)."""
-    frames = _frames_sync(track["path"], track["sample_rate"])
+    frames = cue.frames(track)
     return Plan(track, None, None, s, frames, 0, None, kind).size
 
 

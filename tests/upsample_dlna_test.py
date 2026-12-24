@@ -92,7 +92,7 @@ alb = next(a for a in get(B + "/api/albums") if a["title"] == "Gapless")
 tracks = get(B + f"/api/album/{alb['id']}")["tracks"]
 rate = tracks[0]["sample_rate"]
 
-s = send(f"/api/zones/{Z}/dsp", {"enabled": True, "dsd": "DSD256", "modulator": "sdm7"}, "PUT")
+s = send(f"/api/zones/{Z}/dsp", {"enabled": True, "gain_db": 0, "dsd": "DSD256", "modulator": "sdm7"}, "PUT")
 check("Upsampling on for the renderer", s["enabled"] and s["dsd"] == "DSD256", s)
 
 send(f"/api/zones/{Z}/play", {"album_id": alb["id"]})

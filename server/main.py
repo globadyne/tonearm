@@ -19,7 +19,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, config, metadata, prefetch
+from . import analysis, config, cue, metadata, prefetch
 from .library import SOURCE_MEDIA, Library
 from .zones.agent import AgentZone
 from .zones.airplay import AirPlayDiscovery
@@ -494,7 +494,8 @@ async def identify(album_id: str):
     a = _lookup_album(album_id)
     tracks = a["tracks"][:3]
     try:
-        results = await metadata.acoustid_identify([t["path"] for t in tracks], [t.get("lead_in") or 0 for t in tracks])
+        paths = [str(await cue_cache.get(t)) if cue.is_cue(t) else t["path"] for t in tracks]
+        results = await metadata.acoustid_identify(paths, [t.get("lead_in") or 0 for t in tracks])
     except metadata.LookupError_ as e:
         return {"results": [], "errors": {"acoustid": str(e)}}
     return {"results": results, "errors": {}}
@@ -641,6 +642,12 @@ async def media(name: str, request: Request):
     if not t or not Path(t["path"]).exists():
         raise HTTPException(404)
     path = Path(t["path"])
+    if cue.is_cue(t):
+        try:
+            path = await cue_cache.get(t)        # just this track, cut out of the album file
+        except RuntimeError as e:
+            log.warning("%s", e)
+            raise HTTPException(500, "can't cut this track out of its album file")
     ext = path.suffix.lower()
     mime = MIME.get(ext, [mimetypes.guess_type(path.name)[0] or "application/octet-stream"])[0]
     size = path.stat().st_size
@@ -699,7 +706,7 @@ async def transcode(name: str, request: Request):
     headers = _dlna_headers("audio/flac", seekable=False)
     if request.method == "HEAD":
         return Response(headers=headers, media_type="audio/flac")
-    args = [config.FFMPEG, "-nostdin", "-v", "error", "-i", t["path"], "-map", "0:a:0"]
+    args = [config.FFMPEG, "-nostdin", "-v", "error", *cue.source_args(t), "-map", "0:a:0"]
     if t["is_dsd"]:
         rate = 176400 if (t["sample_rate"] or 0) <= 2822400 else 352800
         args += ["-af", config.resample_filter(rate), "-sample_fmt", "s32",
@@ -1386,7 +1393,7 @@ async def ws_phone(ws: WebSocket):
         else:
             zone = PhoneZone(str(hello["device_id"])[:40], hello.get("name") or "Phone",
                              hello.get("platform") or "android", ws, library, zones.notify)
-            zone._warm = phone_cache.warm
+            zone._warm = lambda tracks, platform: (phone_cache.warm(tracks, platform), cue_cache.warm(tracks))
             zones.add(zone)
         zone.notify()
         log.info("phone connected: %s", zone.name)
@@ -1413,13 +1420,16 @@ class PhoneCache:
 
     LIMIT = 3 << 30
 
+    NAME = "phone"
+
     def __init__(self):
-        self.dir = config.DATA_DIR / "cache" / "phone"
+        self.dir = config.DATA_DIR / "cache" / self.NAME
         self.dir.mkdir(parents=True, exist_ok=True)
         self.jobs: dict[int, asyncio.Task] = {}
 
     def path(self, t: dict) -> Path:
-        return self.dir / f"{t['id']}-{int(t.get('mtime') or 0)}.flac"
+        part = f"-{t['cue_start']}-{t['cue_end']}" if cue.is_cue(t) else ""
+        return self.dir / f"{t['id']}-{int(t.get('mtime') or 0)}{part}.flac"
 
     async def get(self, t: dict) -> Path:
         p = self.path(t)
@@ -1434,7 +1444,17 @@ class PhoneCache:
 
     async def _make(self, t: dict, p: Path):
         tmp = p.with_suffix(".part")
-        args = [config.FFMPEG, "-nostdin", "-v", "error", "-y", "-i", t["path"], "-map", "0:a:0", "-ac", "2"]
+        args = self._args(t) + [str(tmp)]
+        proc = await asyncio.create_subprocess_exec(*args, stderr=asyncio.subprocess.DEVNULL)
+        await proc.wait()
+        if proc.returncode != 0 or not tmp.exists():
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"conversion failed for {t['path']}")
+        tmp.replace(p)
+        self._trim()
+
+    def _args(self, t: dict) -> list[str]:
+        args = [config.FFMPEG, "-nostdin", "-v", "error", "-y", *cue.source_args(t), "-map", "0:a:0", "-ac", "2"]
         if t.get("is_dsd"):
             # 24/88.2: more than the phone's own output and Bluetooth can carry
             args += ["-af", config.resample_filter(88200), "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
@@ -1443,14 +1463,7 @@ class PhoneCache:
                      "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
         elif (t.get("bit_depth") or 16) > 16:
             args += ["-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
-        args += ["-c:a", "flac", "-compression_level", "2", "-f", "flac", str(tmp)]
-        proc = await asyncio.create_subprocess_exec(*args, stderr=asyncio.subprocess.DEVNULL)
-        await proc.wait()
-        if proc.returncode != 0 or not tmp.exists():
-            tmp.unlink(missing_ok=True)
-            raise RuntimeError(f"conversion failed for {t['path']}")
-        tmp.replace(p)
-        self._trim()
+        return args + ["-c:a", "flac", "-compression_level", "2", "-f", "flac"]
 
     def _trim(self):
         files = sorted(self.dir.glob("*.flac"), key=lambda f: f.stat().st_mtime)
@@ -1468,7 +1481,26 @@ class PhoneCache:
                 self.jobs[t["id"]] = asyncio.create_task(self._make(t, self.path(t)))
 
 
+class CueCache(PhoneCache):
+    """Tracks cut out of album images (CUE), as FLAC with the samples unchanged, for
+    endpoints that play files: network renderers and phones."""
+    NAME = "cue"
+
+    def _args(self, t: dict) -> list[str]:
+        args = [config.FFMPEG, "-nostdin", "-v", "error", "-y", *cue.source_args(t), "-map", "0:a:0"]
+        if (t.get("bit_depth") or 16) > 16:
+            args += ["-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+        return args + ["-map_metadata", "-1", "-c:a", "flac", "-compression_level", "2", "-f", "flac"]
+
+    def warm(self, tracks: list[dict]):
+        for t in tracks:
+            if t and cue.is_cue(t) and not self.path(t).exists() and t["id"] not in self.jobs:
+                self.jobs[t["id"]] = asyncio.create_task(self._make(t, self.path(t)))
+
+
 phone_cache = PhoneCache()
+cue_cache = CueCache()
+prefetch.cut_ahead = cue_cache.warm
 
 
 @app.api_route("/phone/{name}", methods=["GET", "HEAD"])

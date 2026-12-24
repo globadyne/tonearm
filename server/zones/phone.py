@@ -25,6 +25,7 @@ import json
 import logging
 from pathlib import Path
 
+from .. import cue
 from .base import Zone
 
 log = logging.getLogger("tonearm.phone")
@@ -34,7 +35,7 @@ NATIVE = {".flac", ".mp3", ".wav", ".m4a", ".aac", ".mp4"}
 
 def phone_delivery(track: dict, platform: str) -> tuple[str, bool]:
     """(url path, converted?) for a track on a phone."""
-    ext = Path(track["path"]).suffix.lower()
+    ext = cue.ext(track)
     alac_on_android = ext in (".m4a", ".mp4") and track.get("codec") == "ALAC" and platform == "android"
     if ext in NATIVE and not alac_on_android and not track.get("is_dsd") and (track.get("sample_rate") or 0) <= 192000:
         return f"/media/{track['id']}{ext}", False
@@ -85,6 +86,8 @@ class PhoneZone(Zone):
         steps = []
         if converted:
             steps.append("Converted to FLAC for the phone" + (" (DSD → PCM)" if t.get("is_dsd") else ""))
+        elif cue.is_cue(t):
+            steps.append("Track cut out of the album file (CUE), samples unchanged")
         else:
             steps.append("Original file, unchanged")
         steps.append("Decoded by the phone, mixed to its output rate")

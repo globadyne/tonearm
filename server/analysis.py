@@ -16,7 +16,7 @@ import time
 
 import numpy as np
 
-from . import config
+from . import config, cue
 
 log = logging.getLogger("tonearm.analysis")
 
@@ -83,9 +83,9 @@ def tuning_cents(mono: np.ndarray, rate: int = RATE) -> tuple[float | None, floa
     return float(np.angle(vec) / (2 * np.pi) * 100), float(abs(vec) / total)
 
 
-def analyse_file(path: str) -> dict:
+def analyse_file(track: dict) -> dict:
     proc = subprocess.run(
-        [config.FFMPEG, "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0",
+        [config.FFMPEG, "-nostdin", "-v", "error", *cue.source_args(track), "-map", "0:a:0",
          "-ac", "2", "-ar", str(RATE), "-f", "f32le", "-"],
         capture_output=True, timeout=900)
     if proc.returncode != 0 or not proc.stdout:
@@ -210,7 +210,7 @@ class Analyzer(threading.Thread):
                 if not t:
                     continue
                 try:
-                    res = analyse_file(t["path"])
+                    res = analyse_file(t)
                 except Exception as e:
                     log.info("analysis failed %s: %s", t["path"], e)
                     continue
@@ -235,7 +235,7 @@ class Analyzer(threading.Thread):
 
             def work(t):
                 try:
-                    return t, analyse_file(t["path"])
+                    return t, analyse_file(t)
                 except Exception as e:
                     log.info("analysis failed %s: %s", t["path"], e)
                     return t, {"peaks": b""}
