@@ -148,6 +148,25 @@ def resample_filter(rate: int, dither: bool = False) -> str:
     return f + (":dither_method=triangular" if dither else "")
 
 
+@lru_cache(maxsize=1)
+def has_limiter() -> bool:
+    try:
+        return "latency" in subprocess.run([FFMPEG, "-v", "error", "-h", "filter=alimiter"],
+                                           capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return False
+
+
+def convert_filter(rate: int, dither: bool = False) -> str:
+    """Resample without clipping. Resampling uncovers peaks between the samples that go
+    over full scale; ffmpeg would cut them off flat. This works in 64-bit float and turns
+    the level down only around such a peak. Everything below full scale passes unchanged."""
+    if not has_limiter():
+        return resample_filter(rate, dither)
+    f = (resample_filter(rate) + ":osf=dbl,alimiter=limit=0.989:level=false:attack=2:release=50:latency=1")
+    return f + (f",aresample={rate}:osf=s16:dither_method=triangular" if dither else "")
+
+
 def resampler_name() -> str:
     return "SoX VHQ" if has_soxr() else "swr, long filter"
 

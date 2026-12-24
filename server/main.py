@@ -1341,11 +1341,13 @@ async def ws_agent(ws: WebSocket):
         old = zones.zones.get(zid)
         if isinstance(old, AgentZone):
             # reconnect: keep the queue
-            old.ws, old.online, zone = ws, True, old
+            zone = old
+            await zone.reattach(ws)
             zone.name = hello.get("name") or zone.name
         else:
             zone = AgentZone(hello["agent_id"], hello.get("name") or "Windows PC", ws, library, zones.notify)
             zones.add(zone)
+        zone.memory = int(hello.get("memory") or 0)
         await zone.on_message({"type": "devices", "devices": hello.get("devices", []),
                                "device": hello.get("device")})
         log.info("agent connected: %s", zone.name)
@@ -1358,7 +1360,7 @@ async def ws_agent(ws: WebSocket):
     except (WebSocketDisconnect, RuntimeError, json.JSONDecodeError):
         pass
     finally:
-        if zone:
+        if zone and zone.ws is ws:        # not when the player has already reconnected
             await zone.close()
             zone.state = "stopped"
             zones.notify(zone)
@@ -1437,7 +1439,7 @@ class PhoneCache:
             # 24/88.2: more than the phone's own output and Bluetooth can carry
             args += ["-af", config.resample_filter(88200), "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
         elif (t.get("sample_rate") or 0) > 192000:
-            args += ["-af", config.resample_filter(96000 if t["sample_rate"] % 48000 == 0 else 88200),
+            args += ["-af", config.convert_filter(96000 if t["sample_rate"] % 48000 == 0 else 88200),
                      "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
         elif (t.get("bit_depth") or 16) > 16:
             args += ["-sample_fmt", "s32", "-bits_per_raw_sample", "24"]

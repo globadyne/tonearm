@@ -227,13 +227,14 @@ async function renderTransport() {
   const npPlay = $("#np-play");
   if (npPlay) { npPlay.querySelector("use").setAttribute("href", playing ? "#i-pause" : "#i-play"); npPlay.setAttribute("aria-label", playing ? "Pause" : "Play"); }
   const sp = z?.signal_path;
-  $("#t-q").innerHTML = sp ? `<span class="lamp ${esc(sp.quality)}"></span>${esc(qualityLabel(sp.quality))}` : "";
+  $("#t-q").innerHTML = sp ? `<span class="lamp ${esc(sp.quality)}"></span>${esc(pathLabel(sp))}` : "";
   renderVolume($("#t-vol"), z);
   renderChips(z);
   renderPosition();
   if (t && t.id !== lastWaveTrack) { lastWaveTrack = t.id; await peaksFor(t.id); renderPosition(); }
 }
-const qualityLabel = (q) => ({ "bit-perfect": "Bit-perfect", lossless: "Lossless", converted: "Converted", upsampled: "Upsampled" }[q] || "");
+const pathLabel = (sp) => qualityLabel(sp?.quality) + (sp?.verified && sp.quality === "bit-perfect" ? ", verified" : "");
+const qualityLabel = (q) => ({ "bit-perfect": "Bit-perfect", lossless: "Lossless", converted: "Converted", upsampled: "Upsampled", eq: "EQ" }[q] || "");
 
 /* ---------- the bar's zone and volume chips, and the zone panel (as Roon) ---------- */
 function volShort(v) {
@@ -793,7 +794,7 @@ function zoneCard(z) {
       <header><svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg>
         <div class="grow"><b>${esc(z.name)}</b><small>${powerLabel(z) || (z.online ? (cur ? "Controlled here" : esc(zoneSubtitle(z).replace(/<[^>]+>/g, ""))) : "Offline")}</small></div>
         ${powerButton(z)}
-        ${playing ? `<span class="lamp ${esc(sp.quality || "")}" title="${esc(qualityLabel(sp.quality))}"></span>` : ""}</header>
+        ${playing ? `<span class="lamp ${esc(sp.quality || "")}" title="${esc(pathLabel(sp))}"></span>` : ""}</header>
       ${np ? `<div class="zc-body">
           <a href="#/album/${encodeURIComponent(np.album_id)}" class="zc-art"><img src="${art(np.album_id, "s")}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"></a>
           <div class="zc-text">
@@ -1407,7 +1408,7 @@ async function renderNow() {
         <div class="volbox" id="np-vol"></div>
       </div>
       <details class="drawer np-signal" ${store.get("np-signal", false) ? "open" : ""}>
-        <summary><span class="d-title quality" style="color:${qcol}"><span class="lamp ${esc(sp.quality)}"></span>${esc(qualityLabel(sp.quality) || "Signal path")}</span><span class="d-sum">${esc(sp.output || "")}</span></summary>
+        <summary><span class="d-title quality" style="color:${qcol}"><span class="lamp ${esc(sp.quality)}"></span>${esc(pathLabel(sp) || "Signal path")}</span><span class="d-sum">${esc(sp.output || "")}</span></summary>
         <div class="signal" style="--quality:${qcol}">
           <div class="node"><span>${esc(sp.source || t.format)}<small>Source file</small></span></div>
           ${(sp.steps || []).map((s) => `<div class="node"><span>${esc(s)}</span></div>`).join("")}
@@ -1476,7 +1477,7 @@ async function renderDsp(el, z) {
       <p class="faint small">${esc(f.about)}</p>
       <label class="field">Modulator<select name="modulator">${opt(cat.modulators, st.modulator)}</select></label>
       <p class="faint small">${esc(m.about)}${noise != null ? ` Designed noise to 20 kHz at ${esc(st.dsd)}: ${Math.round(noise)} dB.` : ""}</p>
-      <p class="faint small">DSD files always play untouched. Headroom avoids clipping on loud masters whose peaks between samples go over 0 dBFS.</p>
+      <p class="faint small">DSD files always play untouched. Headroom leaves space for peaks between the samples, which go over full scale on about half of modern masters. −3 dB is enough for nearly all of them; “None” is slightly louder but clips those peaks.</p>
     </form></details>`;
   const form = el.querySelector("form");
   form.onchange = async () => {

@@ -10,13 +10,16 @@ Protocol (JSON text frames + binary audio frames, strictly ordered):
     {"type":"pause"} / {"type":"resume"}
     {"type":"select_device","device":ID}
   agent -> server
-    {"type":"hello","agent_id","name","devices":[...],"device":ID,"version"}
+    {"type":"hello","agent_id","name","devices":[...],"device":ID,"version","memory":BYTES}
+                                                     memory: how much audio the player can hold
     {"type":"caps","device":ID,"rates":[Hz],"dsd_rates":[Hz]}   what the device accepts
-    {"type":"status","session":N,"seg":K,"frames":F,"played":S,"buffered":B,"state":...}
+    {"type":"status","session":N,"seg":K,"frames":F,"played":S,"buffered":B,"state":...,
+     "check":[seg,frames,crc], "done":[[seg,frames,crc],...], "gaps":N}   see server/verify.py
     {"type":"error","message":...}
 
-The server stays a few seconds ahead of playback, using the agent's played
-seconds for flow control. Consecutive segments in the same format are played
+The server loads the whole playing track into the player's memory when it fits (so
+a busy server or network can't interrupt it), and otherwise stays a few seconds
+ahead, using the agent's played seconds for flow control. Consecutive segments in the same format are played
 back to back by the agent without reopening the device: that is the gapless
 path. A format change (e.g. 44.1 -> 96 kHz, or PCM -> DoP) reopens the device,
 as every bit-perfect player must.
@@ -29,12 +32,14 @@ import logging
 
 from .. import dsp
 from .. import eq as eqmod
+from .. import verify
 from ..stream import Program
 from .base import Zone
 
 log = logging.getLogger("tonearm.agent")
 
-AHEAD = 8.0   # seconds sent ahead of playback (plenty of LAN bandwidth)
+AHEAD = 8.0   # seconds always sent ahead of playback, across tracks
+PACE = 10.0   # beyond that, the rest of the track is loaded at up to 10x real time
 
 
 class AgentZone(Zone):
@@ -57,6 +62,17 @@ class AgentZone(Zone):
         self.dsd_rates: set | None = None  # DSD rates it plays natively (ASIO DSD mode)
         self._retried: set = set()
         self.device: str | None = None
+        self.memory = 0                    # bytes of audio the player can hold (0: older player)
+        self._playing_seg: int | None = None
+        self._gaps = 0
+        self._interrupted = False          # the connection dropped while music was playing
+
+    async def reattach(self, ws):
+        """The same player on a new connection. It has kept playing what was in its memory."""
+        self._interrupted = self._interrupted or bool(self._feeder and self.state in ("playing", "paused"))
+        self.ws = ws
+        await self._cancel_feeder()
+        self.online = True
 
     async def _send_json(self, obj):
         async with self._send_lock:
@@ -82,9 +98,11 @@ class AgentZone(Zone):
         self.session += 1
         self._segs = {}
         self._sent = self._played = 0.0
+        self._playing_seg, self._gaps, self._interrupted = None, 0, False
         self.index = index
         self.state = "buffering"
         self.error = None
+        self.signal_path = None          # nothing is known (or verified) about the new track yet
         self.set_position(position, playing=False)
         await self._send_json({"type": "flush", "session": self.session})
         self._feeder = asyncio.create_task(self._feed(Program(self.track_at, "native", index, position,
@@ -112,32 +130,108 @@ class AgentZone(Zone):
             # (a cancelled async generator isn't closed until garbage collection)
             await program.close()
 
+    def _room(self, seg_no: int, bps: float) -> bool:
+        """May more of segment seg_no be sent now?"""
+        ahead = self._sent - self._played
+        if ahead <= AHEAD:
+            return True
+        # beyond the usual few seconds: only the track that's playing, while it fits
+        return seg_no == (self._playing_seg or 1) and ahead * bps < self.memory
+
+    async def _wait_for_room(self, session: int, seg_no: int, bps: float):
+        while not self._room(seg_no, bps) and self.session == session:
+            self._progress.clear()
+            try:
+                await asyncio.wait_for(self._progress.wait(), 1.0)
+            except asyncio.TimeoutError:
+                pass
+
     async def _feed_inner(self, program: Program, session: int):
         seg_no = 0
         try:
             async for seg in program.segments():
                 seg_no += 1
-                self._segs[seg_no] = {"qi": seg.index, "start": seg.start, "rate": seg.fmt.rate,
-                                      "kind": seg.fmt.kind, "dsd_rate": seg.track.get("sample_rate"),
-                                      "sp": seg.path.to_dict()}
+                check = await asyncio.to_thread(verify.SegmentCheck, seg.fmt, seg.track,
+                                                seg.start <= 0 and seg.path.quality == "bit-perfect")
+                rec = self._segs[seg_no] = {"qi": seg.index, "start": seg.start, "rate": seg.fmt.rate,
+                                            "kind": seg.fmt.kind, "dsd_rate": seg.track.get("sample_rate"),
+                                            "sp": seg.path.to_dict(), "check": check, "sent": False}
                 await self._send_json({"type": "format", "session": session, "seg": seg_no,
                                        "fmt": seg.fmt.to_dict(), "track_id": seg.track["id"]})
                 bps = seg.fmt.rate * seg.fmt.frame_bytes
                 async for chunk in seg.chunks:
+                    check.add(chunk)
                     await self._send_bytes(chunk)
                     self._sent += len(chunk) / bps
-                    while self._sent - self._played > AHEAD and self.session == session:
-                        self._progress.clear()
-                        try:
-                            await asyncio.wait_for(self._progress.wait(), 1.0)
-                        except asyncio.TimeoutError:
-                            pass
+                    await self._wait_for_room(session, seg_no, bps)
+                    if self._sent - self._played > AHEAD:
+                        await asyncio.sleep(len(chunk) / bps / PACE)
+                check.finish()
+                rec["sent"] = True
+                self._show_path(seg_no)
+                self.notify()
+                # the next track is looked up as late as before, so queue edits still count
+                while self._sent - self._played > AHEAD and self.session == session:
+                    await self._wait_for_room(session, -1, bps)
             await self._send_json({"type": "eos", "session": session})
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log.warning("%s: feed failed: %s", self.name, e)
-            self.error = str(e)
+            if self.online:
+                self.error = str(e)
+                self.notify()
+            else:
+                self._interrupted = True
+
+    def _show_path(self, seg_no):
+        """Signal path of the playing segment, with what's been proved about it so far."""
+        seg = self._segs.get(seg_no)
+        if not seg or seg_no != self._playing_seg:
+            return
+        sp = dict(seg["sp"], output=seg["sp"]["output"] + f" · {self.device_name()}")
+        steps = list(sp["steps"])
+        if self.memory and seg["sent"]:
+            steps.append("Whole track loaded in the player's memory")
+        v = verify.describe(seg["check"], sp["quality"], self._gaps)
+        if v:
+            sp["verified"] = v["ok"]
+            steps.append(v["text"])
+            if not v["ok"] and seg["check"].result is False and sp["quality"] in ("bit-perfect", "lossless"):
+                sp["quality"] = "converted"
+        sp["steps"] = steps
+        self.signal_path = sp
+
+    def _checksums(self, msg: dict) -> bool:
+        """Compare the player's checksums with ours. True when something new is known."""
+        changed = False
+        got = [(c, True) for c in msg.get("done") or []] + ([(msg["check"], False)] if msg.get("check") else [])
+        for (no, frames, crc), done in got:
+            seg = self._segs.get(no)
+            if seg and seg["check"].compare(frames, crc, done):
+                changed = True
+                if not seg["check"].result:
+                    log.warning("%s: checksum mismatch in segment %s at frame %s", self.name, no, frames)
+        if (msg.get("gaps") or 0) != self._gaps:
+            self._gaps = msg.get("gaps") or 0
+            changed = True
+        return changed
+
+    async def _pick_up(self, msg: dict, seg: dict):
+        """After a dropped connection: carry on where the player's memory runs out."""
+        if msg.get("state") == "playing" or msg.get("state") == "paused":
+            return
+        self._interrupted = False
+        if seg["sent"]:
+            nxt, pos = seg["qi"] + 1, 0.0
+        else:
+            nxt, pos = seg["qi"], seg["start"] + (msg.get("frames") or 0) / seg["rate"]
+        if self.track_at(nxt):
+            log.info("%s: connection is back; carrying on", self.name)
+            await self.start(nxt, pos)
+        else:
+            self.state = "stopped"
+            self.set_position(0, playing=False)
             self.notify()
 
     async def on_message(self, msg: dict):
@@ -148,11 +242,17 @@ class AgentZone(Zone):
             self._played = float(msg.get("played") or 0)
             self._progress.set()
             seg = self._segs.get(msg.get("seg"))
+            self._playing_seg = msg.get("seg") or None
+            news = self._checksums(msg)
             state = msg.get("state")
+            if self._interrupted and seg:
+                await self._pick_up(msg, seg)
+                if msg.get("session") != self.session:
+                    return
             prev = (self.index, self.state)
             if seg:
                 self.index = seg["qi"]
-                self.signal_path = dict(seg["sp"], output=seg["sp"]["output"] + f" · {self.device_name()}")
+                self._show_path(msg["seg"])
                 pos = seg["start"] + (msg.get("frames") or 0) / seg["rate"]
                 if state == "playing":
                     self.state = "playing"
@@ -191,7 +291,7 @@ class AgentZone(Zone):
                 # stop sending audio the device can't play
                 asyncio.create_task(self._cancel_feeder())
                 self.state = "stopped"
-            if (self.index, self.state) != prev or state in ("ended", "format_error"):
+            if news or (self.index, self.state) != prev or state in ("ended", "format_error"):
                 self.notify()
         elif t == "caps":
             if msg.get("device") == self.device or self.device is None:
@@ -246,5 +346,7 @@ class AgentZone(Zone):
             await self.start(self.index, self.current_position())
 
     async def close(self):
-        await self._cancel_feeder()
         self.online = False
+        if self._feeder and self.state in ("playing", "paused"):
+            self._interrupted = True
+        await self._cancel_feeder()

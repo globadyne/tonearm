@@ -18,6 +18,7 @@ use tungstenite::{Message, WebSocket};
 
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-rust");
 const DISCOVERY_PORT: u16 = 8687;
+const MEMORY: u64 = 512 << 20;      // audio the server may load ahead: a whole CD or hi-res track
 
 struct Args {
     server: Option<String>,
@@ -147,6 +148,7 @@ fn main() {
     let player = Player::new(output::make(args.null, &device));
     { let p = player.clone(); std::thread::spawn(move || p.device_loop()); }
 
+    let mut last_caps = Value::Null;
     let mut lost_since: Option<Instant> = None;
     let mut connected_once = false;
     loop {
@@ -166,7 +168,6 @@ fn main() {
             Err(e) => {
                 log::warn!("can't reach Tonearm at {server} ({e}); retrying");
                 lost_since.get_or_insert_with(Instant::now);
-                player.flush(-1);
                 if args.server.is_none() { cfg.remove("server"); }
                 std::thread::sleep(Duration::from_secs(3));
                 continue;
@@ -177,9 +178,12 @@ fn main() {
         lost_since = None;
         log::info!("connected to {server} as '{name}' (player {VERSION})");
         let hello = json!({"type": "hello", "agent_id": agent_id, "name": name, "version": VERSION,
-                           "devices": devices, "device": device});
+                           "devices": devices, "device": device, "memory": MEMORY});
+        // reconnected mid-track: don't disturb the driver, the last answer still holds
+        let now = if player.is_open() && last_caps.get("device") == Some(&json!(device)) { last_caps.clone() } else { caps(&player, &device) };
+        last_caps = now.clone();
         let sent = ws.send(Message::Text(hello.to_string()))
-            .and_then(|_| ws.send(Message::Text(caps(&player, &device).to_string())));
+            .and_then(|_| ws.send(Message::Text(now.to_string())));
         if sent.is_err() { continue; }
 
         let (mut session, mut seg, mut fmt): (i64, Option<i64>, Option<Format>) = (0, None, None);
@@ -223,7 +227,8 @@ fn main() {
                                 save_config(&cfg);
                                 player.replace_output(output::make(args.null, &device));
                                 let _ = ws.send(Message::Text(json!({"type": "devices", "devices": devices, "device": device}).to_string()));
-                                let _ = ws.send(Message::Text(caps(&player, &device).to_string()));
+                                last_caps = caps(&player, &device);
+                                let _ = ws.send(Message::Text(last_caps.to_string()));
                             }
                         }
                         _ => {}
@@ -235,7 +240,7 @@ fn main() {
         };
         log::warn!("lost Tonearm at {server} ({err}); reconnecting");
         lost_since.get_or_insert_with(Instant::now);
-        player.flush(-1);
+        // not flushed: what's in memory plays on, and Tonearm picks up from there when it's back
         if args.server.is_none() { cfg.remove("server"); }
         std::thread::sleep(Duration::from_secs(3));
     }

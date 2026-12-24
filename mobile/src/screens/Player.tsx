@@ -151,7 +151,7 @@ export function NowPlaying() {
             <Pressable onPress={() => setShowPath(!showPath)} style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 12 }}>
               <Icon name={showPath ? "chevron-down" : "chevron-forward"} size={16} color={t.muted} />
               <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: qc }} />
-              <T weight="semibold" color={qc}>{qualityLabel(sp.quality) || "Signal path"}</T>
+              <T weight="semibold" color={qc}>{(qualityLabel(sp.quality) + (sp.verified && sp.quality === "bit-perfect" ? ", verified" : "")) || "Signal path"}</T>
               <Muted size={13} numberOfLines={1} style={{ flex: 1 }}>{sp.output || ""}</Muted>
             </Pressable>
             {showPath ? (

@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import uuid
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -407,6 +408,9 @@ class NullOutput(Output):
 
 
 # ---------------------------------------------------------------- player
+MEMORY = 512 << 20      # audio the server may load ahead: a whole CD or hi-res track
+
+
 class Player:
     """Buffers segments and feeds the output callback, tracking position exactly."""
 
@@ -431,6 +435,34 @@ class Player:
         self.started = False
         self.idle_since = None
         self.failed: set = set()        # (session, seg) the device refused; their audio is skipped
+        self._reset_check()
+
+    # Checksums of what the driver was given, so Tonearm can prove nothing changed on the
+    # way (server/verify.py): a running CRC-32 per segment, reported once a second and at its end.
+    def _reset_check(self):
+        self.crc = 0
+        self.check = None            # [seg, frames, crc] at the last whole second
+        self.done: collections.deque = collections.deque(maxlen=4)
+        self.gaps = 0
+        self._dry = False
+
+    def _unconvert(self, conv: bytes, fmt) -> bytes:
+        """Device samples back to the wire format: what was really handed over."""
+        dt, src16 = self.dev_dtype, fmt["sample_fmt"] == "s16le"
+        if dt == "dsd8" or (src16 and dt == "int16"):
+            return conv
+        if dt == "int24":
+            b = np.zeros((len(conv) // 3, 4), np.uint8)
+            b[:, 1:] = np.frombuffer(conv, np.uint8).reshape(-1, 3)
+            v = b.reshape(-1).view("<i4")
+        else:
+            v = np.frombuffer(conv, "<i4")
+        return (v >> 16).astype("<i2").tobytes() if src16 else v.tobytes()
+
+    def _end_segment(self):
+        if self.playing_seg:
+            self.done.append([self.playing_seg, self.seg_frames, self.crc])
+        self.crc, self.check = 0, None
 
     def _start(self):
         if not self.started and not self.paused:
@@ -468,6 +500,7 @@ class Player:
             self.eos = False
             self.state = "idle"
             self._partial = b""
+            self._reset_check()
         self._stop()
 
     def add(self, session, seg, fmt, data):
@@ -568,17 +601,22 @@ class Player:
                 if not self._fmt_eq(ifmt, fmt):
                     break   # next segment needs a device reopen
                 in_frame = ifmt["channels"] * WIDTH[ifmt["sample_fmt"]]
-                take_frames = min((need - written) // frame_out, len(data) // in_frame)
+                if self.playing_seg != seg:
+                    self._end_segment()
+                    self.playing_seg, self.seg_frames = seg, 0
+                take_frames = min((need - written) // frame_out, len(data) // in_frame,
+                                  ifmt["rate"] - self.seg_frames % ifmt["rate"])     # stop at each whole second
                 if take_frames <= 0:
                     break
                 chunk = data[: take_frames * in_frame]
                 rest = data[take_frames * in_frame:]
                 conv = self._convert(chunk, ifmt)
                 out[written: written + len(conv)] = conv
+                self.crc = zlib.crc32(self._unconvert(bytes(out[written: written + len(conv)]), ifmt), self.crc)
                 written += len(conv)
-                if self.playing_seg != seg:
-                    self.playing_seg, self.seg_frames = seg, 0
                 self.seg_frames += take_frames
+                if self.seg_frames % ifmt["rate"] == 0:
+                    self.check = [seg, self.seg_frames, self.crc]
                 secs = take_frames / ifmt["rate"]
                 self.played += secs
                 self.buffered = max(0.0, self.buffered - secs)
@@ -591,11 +629,17 @@ class Player:
             if written < need:
                 out[written:need] = self._silence(need - written)
                 if not self.items:
+                    if self.eos and self.state != "ended":
+                        self._end_segment()
+                    elif not self.eos and self.playing_seg and not self._dry:
+                        self._dry = True
+                        self.gaps += 1
                     self.state = "ended" if self.eos else ("buffering" if self.playing_seg else "idle")
                 else:
                     self.need_reopen.set()
             else:
                 self.state = "playing"
+                self._dry = False
 
     def status(self):
         with self.lock:
@@ -604,7 +648,8 @@ class Player:
                 st = "format_error"
             return {"type": "status", "session": self.session, "seg": self.playing_seg,
                     "frames": self.seg_frames, "played": round(self.played, 3),
-                    "buffered": round(self.buffered, 2), "state": st, "message": self.error}
+                    "buffered": round(self.buffered, 2), "state": st, "message": self.error,
+                    "check": self.check, "done": list(self.done), "gaps": self.gaps}
 
 
 # ---------------------------------------------------------------- network
@@ -654,9 +699,12 @@ def caps(player, device) -> dict:
     """What the chosen device accepts. DSD probing briefly switches the ASIO driver's
     mode, so it only runs while the device is closed; otherwise the last answer is reused."""
     out = player.output
+    if player.cur_fmt is not None and getattr(out, "_caps", None):
+        return out._caps            # playing (reconnected mid-track): don't disturb the driver
     known = getattr(out, "_dsd_rates", None)
     dsd_rates = out.supported_dsd_rates() if player.cur_fmt is None or known != "unknown" else None
-    return {"type": "caps", "device": device, "rates": out.supported_rates(), "dsd_rates": dsd_rates}
+    out._caps = {"type": "caps", "device": device, "rates": out.supported_rates(), "dsd_rates": dsd_rates}
+    return out._caps
 
 
 async def run(args):
@@ -723,7 +771,8 @@ async def run(args):
                 connected_once, lost_since = True, None
                 log.info("connected to %s as '%s'", server, name)
                 await ws.send(json.dumps({"type": "hello", "agent_id": agent_id, "name": name,
-                                          "version": VERSION, "devices": devices, "device": device}))
+                                          "version": VERSION, "devices": devices, "device": device,
+                                          "memory": MEMORY}))
                 await ws.send(json.dumps(await asyncio.to_thread(caps, player, device)))
                 cur = {"session": 0, "seg": None, "fmt": None}
 
@@ -766,7 +815,7 @@ async def run(args):
         except Exception as e:
             log.warning("can't reach Tonearm at %s (%s); retrying", server, e)
             lost_since = lost_since or time.monotonic()
-            player.flush(-1)
+            # not flushed: what's in memory plays on, and Tonearm picks up from there when it's back
             if not args.server:
                 cfg.pop("server", None)   # look the server up again, it may have moved
             await asyncio.sleep(3)

@@ -71,6 +71,70 @@ struct Inner {
     started: bool,
     idle_since: Option<Instant>,
     failed: Vec<(i64, Option<i64>)>,
+    // Checksums of what the driver was given, so Tonearm can prove nothing changed on
+    // the way (server/verify.py): a running CRC-32 per segment, noted once a second.
+    crc: u32,
+    check: Option<(i64, u64, u32)>,
+    done: [Option<(i64, u64, u32)>; 4],
+    gaps: u32,
+    dry: bool,
+}
+
+impl Inner {
+    fn reset_check(&mut self) {
+        self.crc = 0;
+        self.check = None;
+        self.done = [None; 4];
+        self.gaps = 0;
+        self.dry = false;
+    }
+    fn end_segment(&mut self) {
+        if let Some(seg) = self.playing_seg {
+            self.done.rotate_left(1);
+            self.done[3] = Some((seg, self.seg_frames, self.crc));
+        }
+        self.crc = 0;
+        self.check = None;
+    }
+}
+
+const CRC_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 { c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }; k += 1; }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
+/// CRC-32 (as zlib's), continuing from `crc`.
+fn crc32(crc: u32, bytes: &[u8]) -> u32 {
+    let mut c = !crc;
+    for &b in bytes { c = CRC_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8); }
+    !c
+}
+
+/// The checksum of device samples, converted back to the wire format: what was really
+/// handed over, not what was meant to be. No allocation (runs in the audio callback).
+fn crc_device(mut crc: u32, out: &[u8], fmt: &Format, dev: DevType) -> u32 {
+    let s16 = fmt.sample_fmt == "s16le";
+    if dev == DevType::Dsd8 || (s16 && dev == DevType::I16) { return crc32(crc, out); }
+    for s in out.chunks_exact(dev.width()) {
+        let v: i32 = match dev {
+            DevType::I32 => i32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+            DevType::I24 => i32::from_le_bytes([0, s[0], s[1], s[2]]),
+            DevType::I32R24 => i32::from_le_bytes([s[0], s[1], s[2], s[3]]) << 8,
+            DevType::F32 => ((f32::from_le_bytes([s[0], s[1], s[2], s[3]]) * 8_388_608.0) as i32) << 8,
+            DevType::I16 => (i16::from_le_bytes([s[0], s[1]]) as i32) << 16,
+            DevType::Dsd8 => unreachable!(),
+        };
+        crc = if s16 { crc32(crc, &((v >> 16) as i16).to_le_bytes()) } else { crc32(crc, &v.to_le_bytes()) };
+    }
+    crc
 }
 
 pub struct Player {
@@ -87,6 +151,7 @@ impl Player {
                 items: VecDeque::new(), session: 0, cur_fmt: None, dev: None, playing_seg: None, seg_frames: 0,
                 played: 0.0, buffered: 0.0, paused: false, state: "idle", eos: false, error: None, dop_phase: 0,
                 started: false, idle_since: None, failed: vec![],
+                crc: 0, check: None, done: [None; 4], gaps: 0, dry: false,
             }),
             reopen: (Mutex::new(false), Condvar::new()),
             output: Mutex::new(output),
@@ -113,6 +178,7 @@ impl Player {
             s.buffered = 0.0;
             s.eos = false;
             s.state = "idle";
+            s.reset_check();
         }
         self.stop_out();
     }
@@ -321,22 +387,26 @@ impl Player {
         let dev = s.dev.unwrap_or(DevType::I32);
         let frame_out = dev.width() * fmt.channels as usize;
         while written < need {
+            let Some(front) = s.items.front() else { break };
+            if !front.fmt.same(&fmt) { break; }       // the next segment needs a device reopen
+            let seg = front.seg;
+            if s.playing_seg != seg { s.end_segment(); s.playing_seg = seg; s.seg_frames = 0; }
+            let to_second = (fmt.rate as u64 - s.seg_frames % fmt.rate as u64) as usize;
             let Some(it) = s.items.front_mut() else { break };
-            if !it.fmt.same(&fmt) { break; }       // the next segment needs a device reopen
             let in_frame = it.fmt.channels as usize * it.fmt.wire_width();
             let avail = (it.data.len() - it.off) / in_frame;
-            let take = ((need - written) / frame_out).min(avail);
+            let take = ((need - written) / frame_out).min(avail).min(to_second);     // stop at each whole second
             if take == 0 { break; }
             let src = &it.data[it.off..it.off + take * in_frame];
             Self::convert(src, &it.fmt, dev, &mut out[written..written + take * frame_out]);
             it.off += take * in_frame;
-            let seg = it.seg;
             let rate = it.fmt.rate as f64;
             let kind_dop = it.fmt.kind == "dop";
             let done = it.off >= it.data.len();
+            s.crc = crc_device(s.crc, &out[written..written + take * frame_out], &fmt, dev);
             written += take * frame_out;
-            if s.playing_seg != seg { s.playing_seg = seg; s.seg_frames = 0; }
             s.seg_frames += take as u64;
+            if s.seg_frames % fmt.rate as u64 == 0 { s.check = seg.map(|n| (n, s.seg_frames, s.crc)); }
             s.played += take as f64 / rate;
             s.buffered = (s.buffered - take as f64 / rate).max(0.0);
             if kind_dop { s.dop_phase = (s.dop_phase + take as u32) % 2; }
@@ -345,6 +415,12 @@ impl Player {
         if written < need {
             Self::silence(&mut s, &mut out[written..]);
             if s.items.is_empty() {
+                if s.eos {
+                    if s.state != "ended" { s.end_segment(); }
+                } else if s.playing_seg.is_some() && !s.dry {
+                    s.dry = true;
+                    s.gaps += 1;
+                }
                 s.state = if s.eos { "ended" } else if s.playing_seg.is_some() { "buffering" } else { "idle" };
             } else {
                 drop(s);
@@ -352,6 +428,7 @@ impl Player {
             }
         } else {
             s.state = "playing";
+            s.dry = false;
         }
     }
 
@@ -361,6 +438,34 @@ impl Player {
         if s.error.is_some() && st != "playing" { st = "format_error"; }
         json!({"type": "status", "session": s.session, "seg": s.playing_seg, "frames": s.seg_frames,
                "played": (s.played * 1000.0).round() / 1000.0, "buffered": (s.buffered * 100.0).round() / 100.0,
-               "state": st, "message": s.error})
+               "state": st, "message": s.error,
+               "check": s.check, "done": s.done.iter().flatten().collect::<Vec<_>>(), "gaps": s.gaps})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc_matches_zlib() { assert_eq!(crc32(0, b"123456789"), 0xCBF4_3926); }
+
+    /// Every device format that can hold the samples gives the wire data's own checksum;
+    /// one that can't (32-bit samples on a 24-bit device) must not.
+    #[test]
+    fn device_formats_round_trip() {
+        let f = |sample_fmt: &str| Format { kind: "pcm".into(), rate: 44100, channels: 2, sample_fmt: sample_fmt.into(), bits: 0 };
+        let s16: Vec<u8> = (0..4000i32).flat_map(|i| ((i * 7919) as i16).to_le_bytes()).collect();
+        let s24: Vec<u8> = (0..4000i32).flat_map(|i| (i.wrapping_mul(1_234_567) << 8).to_le_bytes()).collect();
+        let s32: Vec<u8> = (0..4000i32).flat_map(|i| i.wrapping_mul(1_234_567).to_le_bytes()).collect();
+        let run = |src: &[u8], fmt: &Format, dev: DevType| {
+            let mut out = vec![0u8; src.len() / fmt.wire_width() * dev.width()];
+            Player::convert(src, fmt, dev, &mut out);
+            crc_device(0, &out, fmt, dev) == crc32(0, src)
+        };
+        for d in [DevType::I16, DevType::I24, DevType::I32, DevType::I32R24, DevType::F32] { assert!(run(&s16, &f("s16le"), d), "16 {d:?}"); }
+        for d in [DevType::I24, DevType::I32, DevType::I32R24, DevType::F32] { assert!(run(&s24, &f("s32le"), d), "24 {d:?}"); }
+        assert!(run(&s32, &f("s32le"), DevType::I32));
+        assert!(!run(&s32, &f("s32le"), DevType::I24));
     }
 }

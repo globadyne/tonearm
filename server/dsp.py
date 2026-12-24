@@ -27,7 +27,10 @@ log = logging.getLogger("tonearm.dsp")
 ROOT = Path(__file__).resolve().parent.parent
 DSD_RATES = {"DSD64": 2822400, "DSD128": 5644800, "DSD256": 11289600, "DSD512": 22579200}
 DEFAULTS = {"enabled": False, "dsd": "DSD256", "filter": "poly-sinc-mp", "modulator": "sdm7",
-            "gain_db": 0.0, "dsd_sources": "native"}   # 'native': DSD files play untouched
+            "gain_db": -3.0, "dsd_sources": "native"}   # 'native': DSD files play untouched
+# -3 dB: peaks between samples go over full scale on about half of all modern masters, and a
+# 1-bit modulator has to clip them. A fixed -3 dB leaves room on ~99% of tracks
+# (measured over 1,267 tracks by ZeeFlow, docs/research/dsp/11).
 
 
 def _exe(name: str) -> str:
@@ -89,7 +92,16 @@ def _load() -> dict:
 
 def settings(zone_id: str) -> dict:
     with _lock:
-        return {**DEFAULTS, **_load().get(zone_id, {})}
+        return _with_defaults(_load().get(zone_id, {}))
+
+
+def _with_defaults(saved: dict) -> dict:
+    # Until headroom became the default, "0" was saved along with every other setting,
+    # so an old 0 is the old default, not a choice. "headroom_set" marks a real choice.
+    s = {**DEFAULTS, **saved}
+    if not saved.get("headroom_set") and saved.get("gain_db") == 0:
+        s["gain_db"] = DEFAULTS["gain_db"]
+    return s
 
 
 def save(zone_id: str, patch: dict) -> dict:
@@ -106,11 +118,12 @@ def save(zone_id: str, patch: dict) -> dict:
             clean[k] = v
         elif k == "gain_db":
             clean[k] = max(-12.0, min(0.0, float(v)))
+            clean["headroom_set"] = True
         elif k == "dsd_sources" and v in ("native", "upsample"):
             clean[k] = v
     with _lock:
         all_ = _load()
-        all_[zone_id] = {**DEFAULTS, **all_.get(zone_id, {}), **clean}
+        all_[zone_id] = {**_with_defaults(all_.get(zone_id, {})), **clean}
         _PATH.write_text(json.dumps(all_, indent=1))
         return all_[zone_id]
 

@@ -181,20 +181,21 @@ def mono_to_stereo(src_ch, out_ch) -> str | None:
 
 
 async def _ffmpeg_pcm(path: str, fmt: Format, start: float, mode: str, convert: bool = False,
-                      src_ch: int | None = None) -> AsyncIterator[bytes]:
+                      src_ch: int | None = None, src_rate: int | None = None) -> AsyncIterator[bytes]:
     args = [config.FFMPEG, "-nostdin", "-v", "error"]
     if start > 0:
         args += ["-ss", f"{start:.3f}"]
     args += ["-i", path, "-map", "0:a:0"]
     afilter = []
     if mode == "airplay":
-        afilter.append(config.resample_filter(44100, dither=True))
+        afilter.append(config.resample_filter(44100, dither=True) if src_rate == 44100
+                       else config.convert_filter(44100, dither=True))
         args += ["-ac", "2"]
     else:
         if mono_to_stereo(src_ch, fmt.channels):
             afilter.append(mono_to_stereo(src_ch, fmt.channels))
         if convert:
-            afilter.append(config.resample_filter(fmt.rate))
+            afilter.append(config.convert_filter(fmt.rate))
     args += ["-af", ",".join(afilter)] if afilter else []
     codec = "pcm_s16le" if fmt.sample_fmt == "s16le" else "pcm_s32le"
     if mode != "airplay":
@@ -361,7 +362,7 @@ class Program:
                     t = self.get_track(j)
                     if self._up_key(t) != key:
                         break
-                    rec = {"frames": 0, "done": asyncio.Event(), "progress": asyncio.Event()}
+                    rec = {"track_id": t["id"], "frames": 0, "done": asyncio.Event(), "progress": asyncio.Event()}
                     eng.tracks[j] = rec
                     before = eng.frames_in
 
@@ -432,7 +433,9 @@ class Program:
             up = self._route(track)
             if up:
                 _, fmt, sp = up
-                if not (self.engine and i in getattr(self.engine, "tracks", {})):
+                ready = getattr(self.engine, "tracks", {}).get(i) if self.engine else None
+                # the queue can change while the engine works ahead: never use another track's audio
+                if not ready or ready["track_id"] != track["id"]:
                     await self._start_engine(i, start, track)
                 yield Segment(i, track, fmt, sp, start, self._engine_chunks(self.engine, i))
                 i, start = i + 1, 0.0
@@ -445,6 +448,6 @@ class Program:
             else:
                 chunks = _ffmpeg_pcm(track["path"], fmt, start, self.mode,
                                      convert=self.mode == "native" and sp.quality == "converted",
-                                     src_ch=track.get("channels"))
+                                     src_ch=track.get("channels"), src_rate=track.get("sample_rate"))
             yield Segment(i, track, fmt, sp, start, chunks)
             i, start = i + 1, 0.0
