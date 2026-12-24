@@ -807,3 +807,59 @@ details.drawer { border-top-color: color-mix(in srgb, var(--line) 70%, transpare
   .zone-card footer .zc-vol { order: 5; flex: 1 1 100%; padding: 0; }
   .zone-card footer .btn.small-btn { margin-left: auto; }
 }
+
+/* ---------- versions table ---------- */
+.vtable th.song { font-weight: 500; font-size: 13px; z-index: 1; min-width: 104px; }
+.vtable td.song { min-width: 104px; }
+.vtable th.vh { min-width: 160px; vertical-align: bottom; padding-bottom: 12px; font-weight: 400; }
+.vtable .vh a { display: grid; gap: 8px; color: var(--text); }
+.vtable .vh .cover { width: 72px; }
+.vtable .vn { font: 600 15px/1.25 var(--body); white-space: normal; }
+.vtable .vh a:hover .vn { text-decoration: underline; }
+.vtable .vh .btn { margin-top: 6px; }
+.vtable td { white-space: normal; vertical-align: top; }
+.vtable tr.same td, .vtable tr.same td * { color: var(--faint); }
+.vtable .refcol { background: color-mix(in srgb, var(--surface) 55%, transparent); }
+.vtable .sect th, .vtable .sect td { padding-top: 26px; font: 600 16px var(--body); color: var(--text); }
+.vtable .warn { color: var(--rose); }
+.vtable .lineage { margin: 0; }
+.cmp-go { display: block; margin-top: 4px; font-size: 13px; padding: 2px 0; text-align: left; }
+
+/* ---------- comparing by ear ---------- */
+.cmp { display: grid; gap: 14px; }
+.cmp h2 { margin: 0; } .cmp p { margin: 0; } .cmp .actions { margin: 0; }
+.cmp-vs { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); }
+.cmp-vs.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.cmp-v { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; align-items: center; text-align: left; min-height: 76px; padding: 12px;
+  background: var(--surface-2); color: var(--text); border: 2px solid transparent; border-radius: var(--radius-m); }
+.cmp-v b { font: 600 30px/1 var(--display, var(--body)); color: var(--muted); }
+.cmp-v small { display: block; color: var(--muted); font-size: 13px; margin-top: 2px; }
+.cmp-v[aria-pressed="true"] { border-color: var(--amber); }
+.cmp-v[aria-pressed="true"] b { color: var(--amber); }
+.cmp-vs.three .cmp-v { grid-template-columns: minmax(0, 1fr); justify-items: center; text-align: center; align-content: start; gap: 8px; overflow-wrap: anywhere; }
+.cmp-ans .btn.primary { flex: 1; justify-content: center; min-height: 46px; font-size: 16px; }
+.cmp-blind { border-top: 1px solid var(--line); padding-top: 14px; display: grid; gap: 8px; }
+.cmp-blind h3 { margin: 0; font-size: 16px; }
+.cmp-bar { display: flex; align-items: center; gap: 10px; } .cmp-bar input { flex: 1; min-width: 0; accent-color: var(--amber); }
+.cmp-end { border-top: 1px solid var(--line); padding-top: 14px; }
+.cmp-score .big { font: 600 34px/1.1 var(--display, var(--body)); margin-bottom: 6px; }
+.lamp.compare { background: var(--paper); }
+
+/* ---------- queue ---------- */
+.q-head { display: flex; align-items: end; gap: 8px; margin: 10px 0 6px; } .q-head h1 { margin-right: auto; }
+.q-h { font-size: 15px; color: var(--muted); margin: 20px 0 2px; font-weight: 600; }
+.list li.past { opacity: .6; }
+.grip { background: none; border: 0; color: var(--faint); padding: 8px 4px; margin-left: -4px; cursor: grab; touch-action: none; display: grid; }
+.grip:hover { color: var(--text); } .grip .icon { width: 18px; height: 18px; }
+.list li.drag { background: var(--surface-2); border-radius: var(--radius-s); box-shadow: 0 6px 18px rgba(0,0,0,.3); position: relative; z-index: 2; }
+#q-repeat[aria-pressed="true"], .np-ctl .np-rep[aria-pressed="true"] { color: var(--amber); }
+.np-ctl { position: relative; }
+.np-ctl .np-rep { position: absolute; right: 0; color: var(--muted); } .np-ctl .np-rep .icon { width: 20px; height: 20px; }
+@media (max-width: 899px) {
+  .np { gap: 12px; padding-top: 0; }
+  .np-art { max-width: min(300px, 62vw); }
+  .big-wave { height: 56px; margin-top: 12px; }
+  .np-foot { margin: 0 0 6px; }
+}
+.vtable th[scope="row"] { vertical-align: top; }
+.vtable .cmp-go { color: var(--amber); } .vtable .cmp-go:hover { text-decoration: underline; }

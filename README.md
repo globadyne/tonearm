@@ -61,6 +61,15 @@ Each cell shows duration, DR, and the difference from the preferred version
 While a song plays, tapping it in another version switches at the same moment
 for A/B listening.
 
+**Compare by ear** (on a PC or Mac running the Tonearm player) plays up to six
+versions of a song side by side: loudness matched (BS.1770, the louder ones turned
+down), switching at the same moment in the music without a gap, with a loop for one
+passage. **Blind test** (ABX) hides which version is playing and scores your answers
+against guessing. Everything plays at one common rate, 24-bit, so only the recording differs.
+
+**CUE sheets**: an album kept as one file with a `.cue` (or a CUESHEET tag inside it)
+shows as separate tracks, cut to the sample and gapless.
+
 **Search** covers titles, artists, composers, labels, catalog numbers, barcodes,
 editions, source media, mastering-engineer tags and everything entered in
 provenance, and each result says which field matched.

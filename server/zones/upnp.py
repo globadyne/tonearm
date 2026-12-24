@@ -695,6 +695,15 @@ class UpnpZone(Zone):
                 self.signal_path = self._signal(nxt, tx)
             await self._set_next()
             changed = True
+        elif uri and self.state == "stopped" and tstate == "PLAYING" and self.queue and not self._expected_next:
+            # the server was restarted while this streamer played on: pick up where it is
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(uri).query).get("q", [""])[0]
+            t = self.track_at(int(q)) if q.isdigit() else None
+            if t and f"/{t['id']}." in uri:
+                self.index, self._current_uri = int(q), uri
+                self.signal_path = self._signal(t, self._uri(self.index, t)[2])
+                await self._set_next()
+                changed = True
         rel = _sec(pos.get("RelTime"))
         if tstate == "PLAYING":
             if self.state != "playing":

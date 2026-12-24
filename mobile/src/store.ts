@@ -5,7 +5,7 @@ import { useSyncExternalStore } from "react";
 
 export type Zone = {
   id: string; name: string; kind: string; online: boolean; state: string;
-  position: number; index: number; queue: number[]; volume: number; muted: boolean;
+  position: number; index: number; queue: number[]; repeat?: boolean; volume: number; muted: boolean;
   now_playing: any | null; signal_path: any | null; error: string | null; details: any;
   native_dsd?: boolean;
 };

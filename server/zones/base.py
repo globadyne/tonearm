@@ -20,6 +20,9 @@ class Zone:
         self._notify = notify
         self.queue: list[int] = []
         self.index = 0
+        self.base: list[int] = []         # the queue as put together by the listener; repeat adds it again
+        self.repeat = False
+        self.restored = False             # set once the saved queue has been looked up (zones/saved.py)
         self.state = "stopped"          # stopped | playing | paused | buffering
         self.position = 0.0
         self._pos_anchor: tuple[float, float] | None = None  # (wall time, position) while playing
@@ -113,7 +116,7 @@ class Zone:
             "id": self.id, "name": self.name, "kind": self.kind,
             "native_dsd": self.native_dsd, "online": self.online,
             "state": self.state, "position": round(self.current_position(), 2),
-            "index": self.index, "queue": self.queue, "volume": self.volume, "muted": self.muted,
+            "index": self.index, "queue": self.queue, "repeat": self.repeat, "volume": self.volume, "muted": self.muted,
             "now_playing": cur, "signal_path": self.signal_path,
             "error": self.error, "details": self.details,
             "vol": self._vol_dict(), "vol_note": self.vol_note,
@@ -130,9 +133,33 @@ class Zone:
 
     # ----- queue operations (shared) -----
     async def play_tracks(self, track_ids: list[int], start_index: int = 0, start_pos: float = 0.0):
-        self.queue = list(track_ids)
+        self.queue, self.base = list(track_ids), list(track_ids)
         self.index = max(0, min(start_index, len(self.queue) - 1))
         await self.start(self.index, start_pos)
+
+    # Repeat adds the same tracks to the end of the queue again, in good time before it runs
+    # out. So every kind of endpoint plays on without a gap, as with any other next track.
+    def _keep_repeating(self) -> bool:
+        if not self.repeat or not self.base or not self.queue or len(self.queue) - self.index > 3:
+            return False
+        while len(self.queue) - self.index <= 3:
+            self.queue.extend(self.base)
+        return True
+
+    async def set_repeat(self, on: bool):
+        self.repeat = bool(on)
+        if not self.repeat and len(self.queue) > len(self.base) > 0:
+            end = -(-(self.index + 1) // len(self.base)) * len(self.base)     # finish this round
+            del self.queue[end:]
+        else:
+            self._keep_repeating()
+        await self.queue_changed()
+        self.notify()
+
+    def _edited(self):
+        """The listener changed the queue: that's what repeats from now on."""
+        if not self.repeat or len(self.queue) <= len(self.base):
+            self.base = list(self.queue)
 
     async def enqueue(self, track_ids: list[int], next_up: bool = False):
         if next_up and self.queue:
@@ -140,6 +167,10 @@ class Zone:
             self.queue[at:at] = track_ids
         else:
             self.queue.extend(track_ids)
+        if self.repeat and len(self.queue) - len(track_ids) > len(self.base):
+            self.base += track_ids          # already into the repeats: part of the next round
+        else:
+            self.base = list(self.queue)
         await self.queue_changed()
         if self.state == "stopped" and len(self.queue) == len(track_ids):
             await self.start(0, 0)
@@ -148,7 +179,12 @@ class Zone:
     async def remove(self, qi: int):
         if not (0 <= qi < len(self.queue)) or qi == self.index:
             return
+        gone = self.queue[qi]
         del self.queue[qi]
+        if self.repeat and gone in self.base and len(self.base) > 1:
+            self.base.remove(gone)
+        else:
+            self._edited()
         if qi < self.index:
             self.index -= 1
         await self.queue_changed()
@@ -157,16 +193,21 @@ class Zone:
     async def move(self, src: int, dst: int):
         if not (0 <= src < len(self.queue)) or not (0 <= dst < len(self.queue)):
             return
-        cur_id = self.queue[self.index]
         tid = self.queue.pop(src)
         self.queue.insert(dst, tid)
-        self.index = self.queue.index(cur_id) if src != self.index else dst
+        if src == self.index:
+            self.index = dst
+        elif src < self.index <= dst:
+            self.index -= 1
+        elif dst <= self.index < src:
+            self.index += 1
+        self._edited()
         await self.queue_changed()
         self.notify()
 
     async def clear(self):
         await self.stop()
-        self.queue, self.index = [], 0
+        self.queue, self.index, self.base = [], 0, []
         self.notify()
 
     async def next(self):
@@ -230,6 +271,13 @@ class ZoneManager:
         self.on_track_change = None
 
     def notify(self, zone: Zone):
+        from . import saved
+        if zone._keep_repeating():
+            try:
+                asyncio.get_running_loop().create_task(zone.queue_changed())
+            except RuntimeError:
+                pass
+        saved.note(zone)
         key = (zone.index, tuple(zone.queue[zone.index:zone.index + 3]))
         if self._warmed.get(zone.id) != key and zone.queue:
             self._warmed[zone.id] = key
@@ -252,6 +300,11 @@ class ZoneManager:
                 pass
 
     def add(self, zone: Zone):
+        from . import saved
+        try:
+            saved.restore(zone)
+        except Exception:
+            log.exception("couldn't restore the queue of %s", zone.name)
         self.zones[zone.id] = zone
         self.broadcast({"type": "zones", "zones": self.summary()})
 

@@ -234,7 +234,7 @@ async function renderTransport() {
   if (t && t.id !== lastWaveTrack) { lastWaveTrack = t.id; await peaksFor(t.id); renderPosition(); }
 }
 const pathLabel = (sp) => qualityLabel(sp?.quality) + (sp?.verified && sp.quality === "bit-perfect" ? ", verified" : "");
-const qualityLabel = (q) => ({ "bit-perfect": "Bit-perfect", lossless: "Lossless", converted: "Converted", upsampled: "Upsampled", eq: "EQ" }[q] || "");
+const qualityLabel = (q) => ({ "bit-perfect": "Bit-perfect", lossless: "Lossless", converted: "Converted", upsampled: "Upsampled", eq: "EQ", compare: "Comparing" }[q] || "");
 
 /* ---------- the bar's zone and volume chips, and the zone panel (as Roon) ---------- */
 function volShort(v) {
@@ -742,6 +742,7 @@ function connect() {
       if (location.hash.startsWith("#/zones")) scheduleZones();
       if (m.zone.id === S.zoneId) {
         renderZoneButton(); renderTransport();
+        if (cmpOpen()) renderCompare();
         renderVolume($("#np-vol"), m.zone); renderVolume($("#sheet-vol"), m.zone);
         const page = location.hash;
         if (page.startsWith("#/now") || page.startsWith("#/queue") ||
@@ -750,6 +751,7 @@ function connect() {
     } else if (m.type === "positions") {
       for (const [id, p] of Object.entries(m.zones)) if (S.zones[id]) S.zones[id].position = p;
       renderPosition();
+      comparePosition();
       zonePositions();
     } else if (m.type === "peaks") {
       S.peaks.delete(m.track_id);
@@ -1258,40 +1260,42 @@ async function renderWork(workId) {
   const chosenRef = S.workRef[workId];
   const w = await api(`/api/versions/${encodeURIComponent(workId)}${chosenRef ? `?reference=${encodeURIComponent(chosenRef)}` : ""}`);
   const ref = w.versions.find((v) => v.id === w.reference) || w.versions[0];
-  const cards = w.versions.map((v) => {
+  // one column per version, one row per fact: read across to see what differs
+  const fact = {};
+  for (const v of w.versions) {
     const c = v.curation, cmpS = v.compare || {};
-    const summary = v.id === ref.id ? "Reference" : cmpS.speed_pct == null ? "" :
+    const speed = v.id === ref.id ? "Reference" : cmpS.speed_pct == null ? "" :
       speedText({ comparable: true, speed_pct: cmpS.speed_pct, cents: cmpS.cents }) + (cmpS.songs < cmpS.of ? ` (${cmpS.songs} of ${cmpS.of} songs)` : "");
-    const rows = [
-      ["Format", fmtChip(v.best_format)],
-      ["Source", esc(c.source_media || "Unknown")],
-      ["Released", esc(v.year || "")],
-      ["Label", esc(v.label || c.pressing?.label || "")],
-      ["Catalog", esc(v.catalog || c.pressing?.catalog || "")],
-      ["Matrix", esc(c.pressing?.matrix || "")],
-      ["Mastering", esc([c.mastering?.engineer, c.mastering?.year, c.mastering?.notes].filter(Boolean).join(", "))],
-      ["Transfer", esc([c.transfer?.playback, c.transfer?.adc].filter(Boolean).join(", "))],
-      ["Processing", c.transfer?.untouched ? "None (flat)" : esc(c.transfer?.processing || "")],
-      ["Speed", summary ? `<span class="${v.id !== ref.id && Math.abs(cmpS.speed_pct || 0) >= 0.3 ? "warn" : ""}">${esc(summary)}</span>` : ""],
-      ["Tuning", cmpS.a4_hz ? `A ≈ ${cmpS.a4_hz.toFixed(1)} Hz` : ""],
-      ["Lead-in", cmpS.lead_in != null ? `${cmpS.lead_in.toFixed(1)} s` : ""],
-      ["Dynamic range", v.dr != null ? `DR${v.dr}` : ""],
-      ["Tracks", `${v.track_count}, ${time(v.duration)}`],
-    ].filter(([, val]) => val);
-    return `<article class="ver ${v.preferred ? "pref" : ""}">
-      <div class="ver-top">${cover(v)}<div><h3><a href="#/album/${encodeURIComponent(v.id)}">${esc(versionName(v))}</a></h3>
-        ${v.preferred ? `<span class="pref-mark">Preferred</span>` : ""}${v.id === ref.id ? `<span class="faint" style="font-size:13px">${v.preferred ? ", " : ""}Reference</span>` : ""}</div></div>
-      ${(c.lineage || []).filter((x) => x.medium).length > 1 ? lineageHTML(c.lineage) : ""}
-      <dl>${rows.map(([k, val]) => `<dt>${k}</dt><dd>${val}</dd>`).join("")}</dl>
-      <div class="actions" style="margin-top:4px"><button class="btn" data-play="${esc(v.id)}"><svg class="icon"><use href="#i-play"/></svg>Play</button></div>
-    </article>`;
+    const f = {
+      Format: fmtChip(v.best_format), Source: esc(c.source_media || ""),
+      Lineage: (c.lineage || []).filter((x) => x.medium).length > 1 ? lineageHTML(c.lineage) : "",
+      Released: esc(v.year || ""), Label: esc(v.label || c.pressing?.label || ""),
+      Catalog: esc(v.catalog || c.pressing?.catalog || ""), Matrix: esc(c.pressing?.matrix || ""),
+      Mastering: esc([c.mastering?.engineer, c.mastering?.year, c.mastering?.notes].filter(Boolean).join(", ")),
+      Transfer: esc([c.transfer?.playback, c.transfer?.adc].filter(Boolean).join(", ")),
+      Processing: c.transfer?.untouched ? "None (flat)" : esc(c.transfer?.processing || ""),
+      "Dynamic range": v.dr != null ? `DR${v.dr}` : "",
+      Speed: speed ? `<span class="${v.id !== ref.id && Math.abs(cmpS.speed_pct || 0) >= 0.3 ? "warn" : ""}">${esc(speed)}</span>` : "",
+      Tuning: cmpS.a4_hz ? `A ≈ ${cmpS.a4_hz.toFixed(1)} Hz` : "", "Lead-in": cmpS.lead_in != null ? `${cmpS.lead_in.toFixed(1)} s` : "",
+      Tracks: `${v.track_count}, ${time(v.duration)}`,
+    };
+    for (const [k, val] of Object.entries(f)) (fact[k] = fact[k] || {})[v.id] = val;
+  }
+  const n = w.versions.length;
+  const facts = Object.entries(fact).filter(([, by]) => Object.values(by).some(Boolean)).map(([k, by]) => {
+    const same = n > 1 && new Set(Object.values(by)).size === 1;
+    return `<tr class="${same ? "same" : ""}"><th class="song" scope="row">${k}</th>${w.versions.map((v) => `<td class="${v.id === ref.id ? "refcol" : ""}">${by[v.id] || `<span class="faint">–</span>`}</td>`).join("")}</tr>`;
   }).join("");
 
   const nowId = zone()?.now_playing?.id;
-  const head = w.versions.map((v) => `<th>${esc(versionName(v))}<span class="d">${esc(v.best_format)}${v.id === ref.id ? ", reference" : ""}</span></th>`).join("");
+  const head = w.versions.map((v) => `<th scope="col" class="vh ${v.id === ref.id ? "refcol" : ""}">
+      <a href="#/album/${encodeURIComponent(v.id)}">${cover(v)}<span class="vn">${esc(versionName(v))}</span></a>
+      <span class="d">${[v.preferred ? `<span class="pref-mark">Preferred</span>` : "", v.id === ref.id ? "Reference" : ""].filter(Boolean).join(", ") || "&nbsp;"}</span>
+      <button class="btn" data-play="${esc(v.id)}"><svg class="icon"><use href="#i-play"/></svg>Play</button></th>`).join("");
   const body = w.matrix.map((row) => {
     const refCell = row.cells[ref.id];
-    return `<tr><td class="song">${esc(row.title)}</td>${w.versions.map((v) => {
+    const several = Object.keys(row.cells).length > 1;
+    return `<tr><td class="song">${esc(row.title)}${several ? `<button class="link-btn cmp-go" data-cmp="${w.matrix.indexOf(row)}">Compare by ear</button>` : ""}</td>${w.versions.map((v) => {
       const c = row.cells[v.id];
       if (!c) return `<td class="faint">–</td>`;
       let detail = "";
@@ -1313,12 +1317,15 @@ async function renderWork(workId) {
 
   view.innerHTML = `<h1 style="margin:10px 0 2px">${esc(w.title)}</h1>
     <div style="font-size:20px" class="muted">${artistLink(w.album_artist)}, ${w.versions.length} versions</div>
-    <div class="versions" style="margin-top:20px">${cards}</div>
-    <h2>Track by track</h2>
-    <div class="toolbar"><label class="field" style="flex-direction:row;display:flex;align-items:center;gap:8px">Compare against
+    <div class="matrix-wrap" style="margin-top:20px"><table class="matrix vtable"><thead><tr><th class="song"></th>${head}</tr></thead>
+      <tbody>${facts}</tbody>
+      <tbody><tr class="sect"><th class="song" scope="colgroup">Songs</th><td colspan="${n}"></td></tr>${body}</tbody></table></div>
+    <div class="toolbar" style="margin-top:18px"><label class="field" style="flex-direction:row;display:flex;align-items:center;gap:8px">Measure against
       <select id="ref-pick" style="width:auto">${w.versions.map((v) => `<option value="${esc(v.id)}" ${v.id === ref.id ? "selected" : ""}>${esc(versionName(v))}</option>`).join("")}</select></label></div>
-    <p class="muted">Speed and pitch come from lining up the music itself against the reference at points every few seconds, so silence and tape leader don't skew them. On analog transfers speed and pitch move together: 1% faster is 17 cents sharp. Tuning shows where the instruments sit against A = 440 Hz. Tap a cell to play that version; while a song is playing, tapping it in another version switches at the same moment.</p>
-    <div class="matrix-wrap"><table class="matrix"><thead><tr><th class="song">Song</th>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+    <p class="muted">Rows that are the same for every version are dimmed. Tap a song's time to play that version; if the song is already playing, it switches at the same moment in the music.</p>
+    <details class="drawer"><summary><span class="d-title">How speed and tuning are measured</span></summary>
+      <p class="muted">The music itself is lined up against the reference every few seconds, so silence and tape leader don't skew it. On analog transfers speed and pitch move together: 1% faster is 17 cents sharp. Tuning shows where the instruments sit against A = 440 Hz.</p></details>`;
+  view.querySelectorAll("[data-cmp]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); startCompare(w, w.matrix[+b.dataset.cmp], ref.id); });
   $("#ref-pick").onchange = (e) => { S.workRef[workId] = e.target.value; renderWork(workId); };
 
   view.querySelectorAll("[data-play]").forEach((b) => b.onclick = () => play({ album_id: b.dataset.play }));
@@ -1340,6 +1347,102 @@ async function renderWork(workId) {
   });
 }
 
+/* ---------- comparing versions by ear: level-matched, gapless, and blind ---------- */
+S.cmpNames = S.cmpNames || {};
+async function startCompare(w, row, refId) {
+  if (!(await needZone())) return;
+  const vs = w.versions.filter((v) => row.cells[v.id]).sort((a, b) => (b.id === refId) - (a.id === refId));
+  for (const v of w.versions) S.cmpNames[v.id] = versionName(v);
+  try {
+    const z = await api(`/api/zones/${encodeURIComponent(S.zoneId)}/compare`, { method: "POST", body: { op: "start", song: row.title, track_ids: vs.map((v) => row.cells[v.id].track_id) } });
+    S.zones[z.id] = z; openCompare();
+  } catch (e) { toast(e.message); }
+}
+async function cmpOp(op, body = {}) {
+  try {
+    const z = await api(`/api/zones/${encodeURIComponent(S.zoneId)}/compare`, { method: "POST", body: { op, ...body } });
+    S.zones[z.id] = z; renderCompare();
+  } catch (e) { toast(e.message); }
+}
+const cmpOpen = () => !!$("#sheet.open .cmp");
+function openCompare() { openSheet(`<div class="cmp"></div>`).setAttribute("aria-label", "Compare versions"); renderCompare(); }
+function renderCompare() {
+  const box = $("#sheet .cmp"), z = zone(), c = z?.compare;
+  if (!box) return;
+  if (!c) { closeZones(); return; }
+  const name = (v) => S.cmpNames[v.album_id] || v.format;
+  const bl = c.blind, on = z.state === "playing" || z.state === "buffering";
+  const focus = document.activeElement?.closest?.("#sheet [data-k]")?.dataset.k;
+  if (c.error || !c.ready) {
+    box.innerHTML = `<h2>Compare “${esc(c.song)}”</h2>${c.error ? `<p class="lk-err">${esc(c.error)}</p>` :
+      `<p class="muted" role="status">Loading ${c.versions.length} versions and measuring how loud each one is… ${c.versions.filter((v) => v.loaded).length} of ${c.versions.length} ready</p>`}
+      <div class="actions"><button class="btn ghost" data-k="stop">Cancel</button></div>`;
+    box.querySelector('[data-k="stop"]').onclick = () => cmpOp("end");
+    return;
+  }
+  const vbtn = (v, i, letter, hide) => `<button class="cmp-v" data-k="v${i}" data-sel="${i}" aria-pressed="${c.current === i}">
+      <b>${letter}</b><span>${esc(name(v))}<small>${esc(v.format)}${hide ? "" : c.match ? (v.gain_db < -0.05 ? `, turned down ${Math.abs(v.gain_db).toFixed(1)} dB` : ", level unchanged") : v.lufs != null ? `, ${v.lufs.toFixed(1)} LUFS` : ""}${v.lined_up ? "" : ", not lined up exactly"}</small></span></button>`;
+  let main;
+  if (bl && !bl.done) {
+    main = `<p class="muted">Round ${bl.rounds + 1}. X is either A or B. Switch as often as you like, then say which.</p>
+      <div class="cmp-vs three">${vbtn(c.versions[bl.a], bl.a, "A", true)}
+        <button class="cmp-v x" data-k="x" aria-pressed="${c.playing_x}"><b>X</b><span>One of the two</span></button>
+        ${vbtn(c.versions[bl.b], bl.b, "B", true)}</div>
+      <div class="actions cmp-ans"><button class="btn primary" data-k="isA">X is A</button><button class="btn primary" data-k="isB">X is B</button>
+        <button class="btn ghost" data-k="score" ${bl.rounds ? "" : "disabled"}>See score</button></div>
+      <p class="faint small">${bl.rounds < 10 ? `${10 - bl.rounds} more round${bl.rounds === 9 ? "" : "s"} for a solid result.` : "That's enough rounds for a solid result."} The score stays hidden until you ask for it.</p>`;
+  } else if (bl) {
+    const pct = bl.chance == null ? null : Math.max(1, Math.round(bl.chance * 100));
+    const heard = bl.chance != null && bl.chance <= 0.05;
+    main = `<div class="cmp-score"><p class="big">${bl.right} of ${bl.rounds} right</p>
+        <p>${heard ? `You can hear the difference. Guessing scores this well only ${pct}% of the time.`
+          : `This doesn't show a difference you can hear. Guessing scores this well ${pct}% of the time.${bl.rounds < 10 ? " More rounds would make it clearer." : ""}`}</p></div>
+      <div class="actions"><button class="btn" data-k="again">Test again</button><button class="btn ghost" data-k="unblind">Back to comparing</button></div>`;
+  } else {
+    main = `<div class="cmp-vs">${c.versions.map((v, i) => vbtn(v, i, v.letter)).join("")}</div>
+      <label class="check"><input type="checkbox" data-k="match" ${c.match ? "checked" : ""}> Match loudness <span class="faint small">The louder version usually seems better, even when it isn't</span></label>
+      <div class="cmp-blind"><h3>Blind test</h3><p class="muted">Can you tell them apart without seeing which is playing?</p>
+        <div class="actions">${c.versions.length > 2 ? `<select data-k="ba" aria-label="First version">${c.versions.map((v, i) => `<option value="${i}" ${i === (S.cmpA ?? 0) ? "selected" : ""}>${v.letter}: ${esc(name(v))}</option>`).join("")}</select>
+          <select data-k="bb" aria-label="Second version">${c.versions.map((v, i) => `<option value="${i}" ${i === (S.cmpB ?? 1) ? "selected" : ""}>${v.letter}: ${esc(name(v))}</option>`).join("")}</select>` : ""}
+          <button class="btn" data-k="blind">Start blind test</button></div></div>`;
+  }
+  const dur = z.now_playing?.duration || 0;
+  box.innerHTML = `<h2>Compare “${esc(c.song)}”</h2>${main}
+    <div class="cmp-bar"><button class="btn" data-k="play" aria-label="${on ? "Pause" : "Play"}"><svg class="icon"><use href="#${on ? "i-pause" : "i-play"}"/></svg></button>
+      <span id="cmp-pos" class="faint"></span><input type="range" id="cmp-seek" data-k="seek" min="0" max="${dur}" step="0.5" aria-label="Position in the song"><span class="faint">${time(dur)}</span></div>
+    <div class="actions"><button class="btn ghost" data-k="loop" aria-pressed="${!!c.loop}">${c.loop ? `Looping ${time(c.loop[0])} to ${time(c.loop[1])}: stop` : "Loop 15 s from here"}</button></div>
+    ${bl && !bl.done ? "" : `<div class="actions cmp-end"><button class="btn primary" data-k="keep">Play ${esc(name(c.versions[c.current ?? 0]))} from here</button><button class="btn ghost" data-k="stop">Stop comparing</button></div>`}`;
+  const k = (key, fn) => { const el = box.querySelector(`[data-k="${key}"]`); if (el) el.onclick = fn; };
+  box.querySelectorAll("[data-sel]").forEach((b) => b.onclick = () => cmpOp("select", { i: +b.dataset.sel }));
+  k("x", () => cmpOp("x")); k("isA", () => cmpOp("answer", { is: "A" })); k("isB", () => cmpOp("answer", { is: "B" }));
+  k("score", () => cmpOp("score")); k("again", () => cmpOp("blind", { a: bl.a, b: bl.b })); k("unblind", () => cmpOp("close_blind"));
+  k("play", () => control("toggle")); k("stop", () => cmpOp("end"));
+  k("loop", () => cmpOp("loop", { start: c.loop ? null : S.zones[S.zoneId].position }));
+  k("keep", () => cmpOp("end", { play: c.versions[c.current ?? 0].track_id }));
+  k("blind", () => {
+    const a = +(box.querySelector('[data-k="ba"]')?.value ?? 0), b = +(box.querySelector('[data-k="bb"]')?.value ?? 1);
+    S.cmpA = a; S.cmpB = b; cmpOp("blind", { a, b });
+  });
+  const m = box.querySelector('[data-k="match"]'); if (m) m.onchange = () => cmpOp("match", { on: m.checked });
+  $("#cmp-seek").onchange = (e) => control("seek", +e.target.value);
+  comparePosition();
+  if (focus) box.querySelector(`[data-k="${focus}"]`)?.focus();
+}
+function comparePosition() {
+  const el = $("#cmp-pos"), z = zone();
+  if (!el || !z) return;
+  el.textContent = time(z.position);
+  const r = $("#cmp-seek"); if (r && document.activeElement !== r) r.value = z.position;
+}
+document.addEventListener("keydown", (e) => {          // A-F and X switch while comparing
+  if (!cmpOpen() || e.ctrlKey || e.metaKey || e.altKey || e.target.matches("select")) return;
+  const c = zone()?.compare, key = e.key.toUpperCase();
+  if (!c?.ready) return;
+  if (c.blind && !c.blind.done) {
+    if (key === "X") cmpOp("x"); else if (key === "A") cmpOp("select", { i: c.blind.a }); else if (key === "B") cmpOp("select", { i: c.blind.b });
+  } else if (!c.blind) { const i = "ABCDEF".indexOf(key); if (key.length === 1 && i >= 0 && i < c.versions.length) cmpOp("select", { i }); }
+});
+
 async function renderSearch(q) {
   setNav("");
   if (!q) return renderLibrary();
@@ -1357,23 +1460,65 @@ async function renderQueue() {
   setNav("queue");
   const z = zone();
   if (!z) { view.innerHTML = `<div class="empty"><h2>No zone selected</h2><p>Choose a zone to see what's queued on it.</p><button class="btn" id="pick">Choose zone</button></div>`; $("#pick").onclick = () => openZones(); return; }
+  if (S.dragging) return;
   const q = await api(`/api/zones/${encodeURIComponent(z.id)}/queue`);
-  view.innerHTML = `<div style="display:flex;align-items:end;gap:12px;margin:10px 0 14px"><h1 style="margin-right:auto">Queue</h1>
-      ${q.tracks.length ? `<button class="btn ghost" id="clear">Clear</button>` : ""}</div>
-    <p class="muted">On ${esc(z.name)}</p>
-    ${q.tracks.length ? `<ul class="list">${q.tracks.map((t, i) => `
-      <li class="${i === q.index ? "current" : ""}">
+  const item = (t, i) => `<li class="${i === q.index ? "current" : i < q.index ? "past" : ""}" data-qi="${i}">
+        ${i > q.index ? `<button class="grip" aria-label="Move ${esc(t.title)}. Use the arrow keys"><svg class="icon"><use href="#i-grip"/></svg></button>` : ""}
         ${t.album_id ? `<a href="${albumHref(t.album_id)}" tabindex="-1"><img class="thumb" src="${art(t.album_id)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"></a>` : ""}
-        <span class="grow" style="min-width:0"><button data-jump="${i}" style="background:none;border:0;text-align:left;padding:0;min-width:0;display:block">
+        <span class="grow" style="min-width:0"><button data-jump="${i}" style="background:none;border:0;text-align:left;padding:0;min-width:0;max-width:100%;display:block">
           <div>${esc(t.title)}</div></button><div class="faint small">${trackSub(t)}</div></span>
-        ${fmtChip(t.format)}
+        <span class="hide-s">${fmtChip(t.format)}</span>
         <span class="faint">${time(t.duration)}</span>
         ${i !== q.index ? `<button class="x" data-rm="${i}" aria-label="Remove ${esc(t.title)}">✕</button>` : `<span style="width:28px"></span>`}
-      </li>`).join("")}</ul>`
+      </li>`;
+  const past = q.tracks.slice(0, q.index), next = q.tracks.slice(q.index + 1), cur = q.tracks[q.index];
+  const left = next.reduce((a, t) => a + (t.duration || 0), 0) + Math.max(0, (cur?.duration || 0) - (z.position || 0));
+  const ends = new Date(Date.now() + left * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  view.innerHTML = `<div class="q-head"><h1>Queue</h1>
+      ${q.tracks.length ? `<button class="btn ghost" id="q-repeat" aria-pressed="${!!z.repeat}"><svg class="icon"><use href="#i-repeat"/></svg>${z.repeat ? "Repeating" : "Repeat"}</button><button class="btn ghost" id="clear">Clear</button>` : ""}</div>
+    <p class="muted">On ${esc(z.name)}${q.tracks.length ? z.repeat ? ", going round until you stop it" : `, ${longTime(left)} left${z.state === "playing" ? `, until ${ends}` : ""}` : ""}</p>
+    ${q.tracks.length ? `
+      ${past.length ? `<details class="drawer q-past" ${S.qPast ? "open" : ""}><summary><span class="d-title">Played</span><span class="d-sum">${pl(past.length, "track")}</span></summary><ul class="list">${past.map((t, i) => item(t, i)).join("")}</ul></details>` : ""}
+      <h2 class="q-h">${z.state === "playing" || z.state === "buffering" ? "Now playing" : "Paused at"}</h2><ul class="list">${cur ? item(cur, q.index) : ""}</ul>
+      ${next.length ? `<h2 class="q-h">Up next</h2><ul class="list" id="q-next">${next.map((t, i) => item(t, q.index + 1 + i)).join("")}</ul>` : ""}`
     : `<div class="empty"><p>The queue is empty. Play an album or use “Add to queue”.</p></div>`}`;
   view.querySelectorAll("[data-jump]").forEach((b) => b.onclick = () => control("jump", +b.dataset.jump));
   view.querySelectorAll("[data-rm]").forEach((b) => b.onclick = async () => { await queueOp({ op: "remove", index: +b.dataset.rm }); renderQueue(); });
   $("#clear") && ($("#clear").onclick = async () => { await queueOp({ op: "clear" }); renderQueue(); });
+  $("#q-repeat") && ($("#q-repeat").onclick = () => control("repeat", !z.repeat));
+  const pastEl = view.querySelector(".q-past"); if (pastEl) pastEl.ontoggle = () => { S.qPast = pastEl.open; };
+  if ($("#q-next")) bindQueueDrag($("#q-next"));
+}
+const longTime = (s) => { const m = Math.round(s / 60); return m < 60 ? pl(m, "minute") : `${Math.floor(m / 60)} h ${m % 60} min`; };
+
+/* Drag upcoming tracks by their handle (mouse or finger), or move them with the arrow keys */
+function bindQueueDrag(list) {
+  const move = async (from, to) => { if (from !== to) await queueOp({ op: "move", from, to }); renderQueue(); };
+  const first = +list.firstElementChild.dataset.qi;
+  list.querySelectorAll(".grip").forEach((g) => {
+    const li = g.closest("li"), from = +li.dataset.qi;
+    g.onkeydown = async (e) => {
+      const d = e.key === "ArrowUp" ? -1 : e.key === "ArrowDown" ? 1 : 0, to = from + d;
+      if (!d || to < first || to >= first + list.children.length) return;
+      e.preventDefault(); await move(from, to);
+      setTimeout(() => document.querySelector(`#q-next li[data-qi="${to}"] .grip`)?.focus(), 120);
+    };
+    g.onpointerdown = (e) => {
+      e.preventDefault();
+      S.dragging = true; li.classList.add("drag");
+      const onMove = (ev) => {
+        const over = [...list.children].find((x) => { const r = x.getBoundingClientRect(); return x !== li && ev.clientY > r.top && ev.clientY < r.bottom; });
+        if (over) { const r = over.getBoundingClientRect(); list.insertBefore(li, ev.clientY > r.top + r.height / 2 ? over.nextSibling : over); }
+        if (ev.clientY < 90) scrollBy(0, -12); else if (ev.clientY > innerHeight - 160) scrollBy(0, 12);
+      };
+      // on the window: moving the row in the page would end a capture on its handle
+      const end = () => {
+        removeEventListener("pointermove", onMove); removeEventListener("pointerup", end); removeEventListener("pointercancel", end);
+        S.dragging = false; li.classList.remove("drag"); move(from, first + [...list.children].indexOf(li));
+      };
+      addEventListener("pointermove", onMove); addEventListener("pointerup", end); addEventListener("pointercancel", end);
+    };
+  });
 }
 
 async function renderNow() {
@@ -1398,10 +1543,12 @@ async function renderNow() {
       ${errBox}
       <canvas class="big-wave" id="np-wave" aria-label="Seek" role="slider" tabindex="0"></canvas>
       <div class="np-times"><span id="np-pos"></span><span id="np-dur"></span></div>
+      ${z.compare ? `<button class="btn" id="np-cmp" style="margin-top:10px">Comparing versions: open</button>` : ""}
       <div class="np-ctl">
         <button id="np-prev" aria-label="Previous"><svg class="icon"><use href="#i-prev"/></svg></button>
         <button id="np-play" class="play" aria-label="${playing ? "Pause" : "Play"}"><svg class="icon"><use href="${playing ? "#i-pause" : "#i-play"}"/></svg></button>
         <button id="np-next" aria-label="Next"><svg class="icon"><use href="#i-next"/></svg></button>
+        <button id="np-repeat" class="np-rep" aria-label="Repeat the queue" aria-pressed="${!!z.repeat}" title="Repeat the queue"><svg class="icon"><use href="#i-repeat"/></svg></button>
       </div>
       <div class="np-foot">
         <button class="np-zone" id="np-zone"><svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg><span>${esc(z.name)}</span></button>
@@ -1421,11 +1568,30 @@ async function renderNow() {
   $("#np-prev").onclick = () => control("previous");
   $("#np-next").onclick = () => control("next");
   $("#np-zone").onclick = () => openZones();
+  $("#np-repeat").onclick = () => control("repeat", !zone()?.repeat);
+  $("#np-cmp") && ($("#np-cmp").onclick = openCompare);
+  bindSwipe(view.querySelector(".np-art"));
   const sig = view.querySelector(".np-signal");
   sig.addEventListener("toggle", () => store.set("np-signal", sig.open));
   renderVolume($("#np-vol"), z);
   await peaksFor(t.id);
   renderPosition();
+}
+
+/* Swipe the cover to skip, as on most phones' players */
+function bindSwipe(el) {
+  let x0 = null, y0 = 0;
+  el.style.touchAction = "pan-y";
+  const inner = el.firstElementChild;
+  el.addEventListener("pointerdown", (e) => { if (e.pointerType !== "mouse") { x0 = e.clientX; y0 = e.clientY; } });
+  el.addEventListener("pointermove", (e) => { if (x0 != null && inner) inner.style.transform = `translateX(${(e.clientX - x0) * 0.6}px)`; });
+  const end = (e) => {
+    if (x0 == null) return;
+    const dx = e.clientX - x0, dy = Math.abs(e.clientY - y0); x0 = null;
+    if (inner) { inner.style.transition = "transform .18s"; inner.style.transform = ""; setTimeout(() => inner.style.transition = "", 200); }
+    if (e.type === "pointerup" && Math.abs(dx) > 60 && Math.abs(dx) > dy) control(dx < 0 ? "next" : "previous");
+  };
+  el.addEventListener("pointerup", end); el.addEventListener("pointercancel", end);
 }
 
 /* ---------------- settings ---------------- */
@@ -1968,6 +2134,16 @@ document.addEventListener("keydown", (e) => {
   if (e.altKey && e.key === "ArrowLeft") history.back();
   if (e.altKey && e.key === "ArrowRight") history.forward();
 });
+
+// Space plays and pauses, / searches, wherever nothing is being typed or pressed
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest("input, textarea, select, button, summary, [contenteditable], [tabindex='0']")) {
+    if (!(e.key === " " && e.target.closest("#sheet .cmp-v"))) return;
+  }
+  if (e.key === " ") { e.preventDefault(); if (!e.repeat) control("toggle"); }
+  if (e.key === "/") { e.preventDefault(); $("#q").focus(); }
+});
+$("#t-q").addEventListener("click", (e) => { if (zone()?.compare) { e.stopPropagation(); openCompare(); } });
 
 (async function init() {
   applyTheme(store.get("theme", null));

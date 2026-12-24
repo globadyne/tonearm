@@ -228,6 +228,7 @@ export function Queue() {
       ListHeaderComponent={
         <View style={{ flexDirection: "row", alignItems: "flex-end", marginBottom: 10 }}>
           <View style={{ flex: 1 }}><T size={30} weight="title">Queue</T><Muted size={14}>On {z.name}</Muted></View>
+          {q.tracks.length ? <Button label={z.repeat ? "Repeating" : "Repeat"} icon="repeat" ghost onPress={() => control("repeat", !z.repeat)} /> : null}
           {q.tracks.length ? <Button label="Clear" ghost onPress={() => op({ op: "clear" })} /> : null}
         </View>
       }

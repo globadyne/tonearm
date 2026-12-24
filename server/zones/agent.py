@@ -65,6 +65,8 @@ class AgentZone(Zone):
         self.memory = 0                    # bytes of audio the player can hold (0: older player)
         self._playing_seg: int | None = None
         self._gaps = 0
+        self.compare = None                # a listening comparison (server/abx.py), while one is on
+        self._preparing: asyncio.Task | None = None
         self._interrupted = False          # the connection dropped while music was playing
 
     async def reattach(self, ws):
@@ -91,18 +93,84 @@ class AgentZone(Zone):
                 pass
         self._feeder = None
 
-    async def start(self, index: int, position: float):
-        await self._cancel_feeder()
-        if not self.track_at(index):
+    # ----- comparing versions by ear (server/abx.py) -----
+    async def start_compare(self, session):
+        await self.end_compare()
+        self.compare = session
+        self.notify()
+
+        async def go():
+            try:
+                await session.prepare(self.notify)
+                if self.compare is not session:
+                    return
+                await self._begin()
+                self.index = max(0, self.index)
+                await self._send_json({"type": "flush", "session": self.session})
+                self._feeder = asyncio.create_task(self._feed_compare(session, self.session))
+                asyncio.create_task(self._watchdog(self.session))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning("%s: comparison failed: %s", self.name, e)
+                session.error = str(e)
+            self.notify()
+        self._preparing = asyncio.create_task(go())
+
+    async def end_compare(self):
+        if self._preparing and not self._preparing.done() and self._preparing is not asyncio.current_task():
+            self._preparing.cancel()
+        self._preparing = None
+        self.compare = None
+
+    async def _feed_compare(self, cmp, session: int):
+        from ..abx import AHEAD as SOON
+        from ..stream import Format, SignalPath
+        fmt = Format("pcm", cmp.rate, 2, "s32le", 24)
+        sp = SignalPath(source=f"Comparing {len(cmp.versions)} versions", output=f"PCM 24/{cmp.rate / 1000:g}", quality="compare")
+        self._segs[1] = {"qi": self.index, "start": 0.0, "rate": fmt.rate, "kind": "pcm", "dsd_rate": None,
+                         "sp": sp.to_dict(), "check": None, "sent": False, "compare": cmp}
+        await self._send_json({"type": "format", "session": session, "seg": 1, "fmt": fmt.to_dict(), "track_id": None})
+        bps = fmt.rate * fmt.frame_bytes
+        async for chunk in cmp.chunks():
+            await self._send_bytes(chunk)
+            self._sent += len(chunk) / bps
+            while self._sent - self._played > SOON and self.session == session:
+                self._progress.clear()
+                try:
+                    await asyncio.wait_for(self._progress.wait(), 1.0)
+                except asyncio.TimeoutError:
+                    pass
+            if self.session != session:
+                return
+
+    async def seek(self, position: float):
+        if self.compare and self.compare.ready:
+            self.compare.seek(position)
             return
+        await super().seek(position)
+
+    def to_dict(self) -> dict:
+        return {**super().to_dict(), "compare": self.compare.to_dict() if self.compare else None}
+
+    async def _begin(self):
+        """A new session: the player drops what it has."""
+        await self._cancel_feeder()
         self.session += 1
         self._segs = {}
         self._sent = self._played = 0.0
         self._playing_seg, self._gaps, self._interrupted = None, 0, False
-        self.index = index
         self.state = "buffering"
         self.error = None
         self.signal_path = None          # nothing is known (or verified) about the new track yet
+
+    async def start(self, index: int, position: float):
+        if not self.track_at(index):
+            await self._cancel_feeder()
+            return
+        await self.end_compare()
+        await self._begin()
+        self.index = index
         self.set_position(position, playing=False)
         await self._send_json({"type": "flush", "session": self.session})
         self._feeder = asyncio.create_task(self._feed(Program(self.track_at, "native", index, position,
@@ -191,6 +259,11 @@ class AgentZone(Zone):
             return
         sp = dict(seg["sp"], output=seg["sp"]["output"] + f" · {self.device_name()}")
         steps = list(sp["steps"])
+        cmp = seg.get("compare")
+        if cmp:
+            steps = [f"All versions at {cmp.rate / 1000:g} kHz, so only the recording differs",
+                     "Level-matched by loudness (BS.1770)" if cmp.match or cmp.blind else "Levels as they are on each version",
+                     "TPDF dither to 24 bit; upsampling and EQ are off while comparing"]
         if self.memory and seg["sent"]:
             steps.append("Whole track loaded in the player's memory")
         v = verify.describe(seg["check"], sp["quality"], self._gaps)
@@ -208,7 +281,7 @@ class AgentZone(Zone):
         got = [(c, True) for c in msg.get("done") or []] + ([(msg["check"], False)] if msg.get("check") else [])
         for (no, frames, crc), done in got:
             seg = self._segs.get(no)
-            if seg and seg["check"].compare(frames, crc, done):
+            if seg and seg["check"] and seg["check"].compare(frames, crc, done):
                 changed = True
                 if not seg["check"].result:
                     log.warning("%s: checksum mismatch in segment %s at frame %s", self.name, no, frames)
@@ -245,7 +318,7 @@ class AgentZone(Zone):
             self._playing_seg = msg.get("seg") or None
             news = self._checksums(msg)
             state = msg.get("state")
-            if self._interrupted and seg:
+            if self._interrupted and seg and not seg.get("compare"):
                 await self._pick_up(msg, seg)
                 if msg.get("session") != self.session:
                     return
@@ -253,7 +326,8 @@ class AgentZone(Zone):
             if seg:
                 self.index = seg["qi"]
                 self._show_path(msg["seg"])
-                pos = seg["start"] + (msg.get("frames") or 0) / seg["rate"]
+                pos = seg["start"] + (msg.get("frames") or 0) / seg["rate"] if not seg.get("compare") \
+                    else seg["compare"].position_at(msg.get("frames") or 0)
                 if state == "playing":
                     self.state = "playing"
                     self.set_position(pos, playing=True)
@@ -329,6 +403,7 @@ class AgentZone(Zone):
         self.notify()
 
     async def stop(self):
+        await self.end_compare()
         await self._cancel_feeder()
         self.session += 1
         try:
@@ -347,6 +422,7 @@ class AgentZone(Zone):
 
     async def close(self):
         self.online = False
+        await self.end_compare()
         if self._feeder and self.state in ("playing", "paused"):
             self._interrupted = True
         await self._cancel_feeder()

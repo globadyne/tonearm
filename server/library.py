@@ -1350,6 +1350,15 @@ class Library:
             "matrix": [matrix[k] for k in order],
         }
 
+    def lineup(self, a: dict, b: dict) -> dict | None:
+        """How track b lines up in time with track a (server/compare.py), or None."""
+        from .compare import align
+        ck = (a["id"], b["id"])
+        if ck not in self._cmp_cache:
+            ea, eb = self.envelope(a["id"]), self.envelope(b["id"])
+            self._cmp_cache[ck] = align(ea, a["lead_in"] or 0, eb, b["lead_in"] or 0) if ea and eb else None
+        return self._cmp_cache[ck]
+
     # the spelling most of an artist's albums use, shown as the artist's name
     _ARTIST_NAME = """(SELECT a2.album_artist FROM albums a2 WHERE a2.artist_key=a.artist_key
         GROUP BY a2.album_artist ORDER BY COUNT(*) DESC, LENGTH(a2.album_artist) DESC, a2.album_artist LIMIT 1)"""

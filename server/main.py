@@ -170,8 +170,11 @@ async def lifespan(app: FastAPI):
             pass
     for t in tasks:
         t.cancel()
+    from .zones import saved
     for z in list(zones.zones.values()):
         try:
+            saved.note(z, now=True)        # before closing: that resets the position
+            z.restored = False
             await z.close()
         except Exception:
             pass
@@ -1233,6 +1236,8 @@ async def zone_control(zone_id: str, request: Request):
         await actions[action]()
     elif action == "seek":
         await z.seek(float(value))
+    elif action == "repeat":
+        await z.set_repeat(bool(value))
     elif action == "jump":
         await z.jump(int(value))
     elif action == "volume":
@@ -1291,8 +1296,78 @@ async def zone_switch(zone_id: str, request: Request):
     target = library.track(new_id)
     if not target:
         raise HTTPException(404)
+    cur = z.track_at(z.index)
+    if cur:         # the same moment in the music: lead-ins and speed differ between versions
+        from .abx import Lineup
+        pos = max(0.0, min(Lineup(library.lineup(cur, target), cur, target).at(pos), max(0.0, target["duration"] - 1)))
     ids = library.album_track_ids(target["album_id"])
     await z.play_tracks(ids, ids.index(new_id), pos)
+    return z.to_dict()
+
+
+@app.post("/api/zones/{zone_id}/compare")
+async def zone_compare(zone_id: str, request: Request):
+    """Compare versions of a song by ear (server/abx.py). Body: {"op": ...}
+    start {track_ids: [reference first], song}; select {i}; x; match {on}; loop {start|null, seconds};
+    blind {a, b}; answer {is: "A"|"B"}; score; close_blind; end {play: track_id|null}."""
+    from . import abx
+    z = _zone(zone_id)
+    b = await request.json()
+    op = b.get("op")
+    if op == "start":
+        if not isinstance(z, AgentZone):
+            raise HTTPException(400, f"Comparing needs a PC or Mac running the Tonearm player; {z.name} can't switch fast enough")
+        if not z.online:
+            raise HTTPException(400, f"{z.name} is offline")
+        tracks = [library.track(int(i)) for i in dict.fromkeys(b.get("track_ids") or [])]
+        if len(tracks) < 2 or not all(tracks):
+            raise HTTPException(400, "Choose at least two versions")
+        tracks = tracks[:abx.MAX_VERSIONS]
+        cur, pos = z.track_at(z.index), 0.0
+        cmps = [None] + [library.lineup(tracks[0], t) for t in tracks[1:]]
+        for t, c in zip(tracks, cmps):        # carry on from the spot that's playing now
+            if cur and cur["id"] == t["id"] and z.state in ("playing", "paused"):
+                pos = abx.Lineup(c, tracks[0], t).back(z.current_position()) if c or t is not tracks[0] else z.current_position()
+        if not cur or cur["id"] not in {t["id"] for t in tracks}:
+            z.queue = library.album_track_ids(tracks[0]["album_id"])
+            z.base, z.index = list(z.queue), z.queue.index(tracks[0]["id"])
+        await z.start_compare(abx.Session(b.get("song") or tracks[0]["title"], tracks, cmps, z.rates, pos))
+        return z.to_dict()
+    c = getattr(z, "compare", None)
+    if not c:
+        raise HTTPException(400, "No comparison is running on this zone")
+    try:
+        if op == "select":
+            c.select(int(b["i"]))
+        elif op == "x":
+            c.play_x()
+        elif op == "match":
+            c.match = bool(b.get("on"))
+        elif op == "loop":
+            c.set_loop(None if b.get("start") is None else float(b["start"]), float(b.get("seconds") or 15))
+        elif op == "blind":
+            c.start_blind(int(b["a"]), int(b["b"]))
+        elif op == "answer":
+            if b.get("is") not in ("A", "B"):
+                raise ValueError("answer A or B")
+            c.answer(b["is"])
+        elif op == "score":
+            c.end_blind()
+        elif op == "close_blind":
+            c.close_blind()
+        elif op == "end":
+            pos = z.current_position()
+            t = next((v for v in c.versions if v.track["id"] == b.get("play")), None)
+            if t:           # carry on with that version, bit-perfect again
+                ids = library.album_track_ids(t.track["album_id"])
+                await z.play_tracks(ids, ids.index(t.track["id"]), max(0.0, t.lineup.at(pos)))
+            else:
+                await z.stop()
+        else:
+            raise ValueError(f"unknown op {op}")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    z.notify()
     return z.to_dict()
 
 
