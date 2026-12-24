@@ -268,6 +268,7 @@ class ZoneManager:
         self.listeners: set[asyncio.Queue] = set()
         self.discovery_tasks: list[asyncio.Task] = []
         self._warmed: dict[str, tuple] = {}
+        self._ram: dict[str, tuple] = {}
         self.on_track_change = None
 
     def notify(self, zone: Zone):
@@ -281,10 +282,14 @@ class ZoneManager:
         key = (zone.index, tuple(zone.queue[zone.index:zone.index + 3]))
         if self._warmed.get(zone.id) != key and zone.queue:
             self._warmed[zone.id] = key
-            from ..prefetch import warm
-            warm(zone)
             if self.on_track_change:
                 self.on_track_change(zone)
+        # the whole rest of the queue is read into memory, so any change to it counts
+        ram = (zone.index, zone.state in ("playing", "buffering"), hash(tuple(zone.queue[max(0, zone.index):])))
+        if self._ram.get(zone.id) != ram and zone.queue:
+            self._ram[zone.id] = ram
+            from ..prefetch import warm
+            warm(zone)
         msg = {"type": "zone", "zone": zone.to_dict()}
         for q in list(self.listeners):
             try:

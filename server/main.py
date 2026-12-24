@@ -283,6 +283,26 @@ def albums(sort: str = "artist", artist: str | None = None, fmt: str | None = No
     return library.albums(sort=sort, artist=artist, fmt=fmt, group_versions=group)
 
 
+_works: dict = {"rev": None, "body": b"", "etag": ""}
+_works_lock = threading.Lock()
+
+
+@app.get("/api/works")
+def works(request: Request):
+    """The whole library, one entry per work with its versions. Kept ready in
+    memory and rebuilt only after something in the database changed."""
+    with _works_lock:
+        rev = library.db.total_changes
+        if _works["rev"] != rev:
+            body = json.dumps(library.works(), ensure_ascii=False, separators=(",", ":")).encode()
+            _works.update(rev=rev, body=body, etag='"' + hashlib.sha1(body).hexdigest()[:16] + '"')
+        body, etag = _works["body"], _works["etag"]
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if request.headers.get("if-none-match", "").removeprefix("W/") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type="application/json", headers=headers)
+
+
 @app.get("/api/album/{album_id}")
 def album(album_id: str):
     a = library.album(album_id)
@@ -614,14 +634,15 @@ def art_versioned(album_id: str, version: str):
 
 
 @app.get("/art/{album_id}")
-def art(album_id: str, size: str = "l"):
+def art(album_id: str, size: str = "l", v: str = ""):
     a = library._q("SELECT art_key FROM albums WHERE id=?", (album_id,))
     key = (a[0]["art_key"] if a else None) or album_id
     p = config.ART_DIR / (f"{key}_s.jpg" if size == "s" else f"{key}.jpg")
     if not p.exists():
         raise HTTPException(404)
     return FileResponse(p, media_type="image/jpeg", headers={
-        "Cache-Control": "public, max-age=86400",
+        # an address with a cover version in it never changes what it shows
+        "Cache-Control": "public, max-age=31536000, immutable" if v else "public, max-age=86400",
         "transferMode.dlna.org": "Interactive",
         "contentFeatures.dlna.org": "DLNA.ORG_PN=JPEG_LRG;DLNA.ORG_OP=01;DLNA.ORG_FLAGS=00f00000000000000000000000000000"})
 

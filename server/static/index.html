@@ -3,16 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#1c1713">
+<meta name="theme-color" content="#17191b">
 <title>Tonearm</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600&display=swap" rel="stylesheet">
+<link rel="preload" href="/static/fonts/barlow-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/static/fonts/barlow-condensed-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/app.css">
 <script>/* apply saved theme before first paint */
 try { var t = JSON.parse(localStorage.getItem("theme") || "null"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
 </script>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%232a231d'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%23f0b54a'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23202326'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%23f0b54a'/%3E%3C/svg%3E">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -43,59 +42,46 @@ try { var t = JSON.parse(localStorage.getItem("theme") || "null"); if (t) docume
   <symbol id="i-home" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3.5 10.5 12 3.5l8.5 7V20a1 1 0 0 1-1 1h-5v-6h-5v6h-5a1 1 0 0 1-1-1z"/></symbol>
   <symbol id="i-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></symbol>
   <symbol id="i-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 9.5 12 16l6.500-6.500"/></symbol>
   <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
 </svg>
 
-<div class="shell">
-  <nav class="rail" aria-label="Main">
-    <div class="brand">Tonearm</div>
-    <a href="#/" data-nav="home"><svg class="icon"><use href="#i-home"/></svg>Home</a>
-    <a href="#/library" data-nav="lib"><svg class="icon"><use href="#i-lib"/></svg>Library</a>
-    <a href="#/artists" data-nav="artists"><svg class="icon"><use href="#i-artist"/></svg>Artists</a>
-    <a href="#/versions" data-nav="versions"><svg class="icon"><use href="#i-vers"/></svg>Versions</a>
-    <a href="#/queue" data-nav="queue"><svg class="icon"><use href="#i-queue"/></svg>Queue</a>
-    <a href="#/now" data-nav="now"><svg class="icon"><use href="#i-now"/></svg>Now playing</a>
-    <a href="#/zones" data-nav="zones"><svg class="icon"><use href="#i-speaker"/></svg>Zones<span class="nav-badge" id="zones-badge" hidden></span></a>
-    <a href="#/settings" data-nav="settings"><svg class="icon"><use href="#i-gear"/></svg>Settings</a>
-    <div class="stats" id="rail-stats"></div>
+<header class="topbar">
+  <button class="ib" id="back" aria-label="Back" title="Back (Alt+←)" hidden><svg class="icon"><use href="#i-back"/></svg></button>
+  <a class="brand" href="#/">Tonearm</a>
+  <nav class="topnav" aria-label="Main">
+    <a href="#/" data-nav="home">Home</a>
+    <a href="#/library" data-nav="lib">Library</a>
+    <a href="#/versions" data-nav="versions">Versions</a>
   </nav>
+  <span class="gap"></span>
+  <label class="sr" for="q">Search library</label>
+  <input id="q" class="search" type="search" placeholder="Title, catalogue no., engineer" autocomplete="off">
+  <button class="ib" id="q-open" aria-label="Search"><svg class="icon"><use href="#i-search"/></svg></button>
+  <button class="ib" id="zone-btn" aria-haspopup="dialog" title="Zones"><svg class="icon"><use href="#i-speaker"/></svg><span class="sr" id="zone-name">No zone</span><span class="nav-badge" id="zones-badge" hidden></span></button>
+  <a class="ib" href="#/settings" data-nav="settings" aria-label="Settings" title="Settings"><svg class="icon"><use href="#i-gear"/></svg></a>
+</header>
 
-  <main class="main">
-    <div class="topbar">
-      <button class="back-btn" id="back" aria-label="Back" title="Back (Alt+←)" hidden><svg class="icon"><use href="#i-back"/></svg></button>
-      <div class="brand">Tonearm</div>
-      <label class="sr" for="q">Search library</label>
-      <input id="q" class="search" type="search" placeholder="Search library, catalog no., engineer…" autocomplete="off">
-      <a class="settings-gear mobile-only" href="#/settings" aria-label="Settings"><svg class="icon"><use href="#i-gear"/></svg></a>
-      <button class="zone-btn" id="zone-btn" aria-haspopup="dialog"><svg class="icon"><use href="#i-speaker"/></svg><span id="zone-name">No zone</span></button>
-    </div>
-    <div id="view"></div>
-  </main>
-</div>
+<main class="main"><div id="view"></div></main>
 
 <section class="transport" id="transport" aria-label="Player">
-  <div class="t-row">
-    <a href="#/now" aria-label="Open now playing"><img class="t-art" id="t-art" alt=""></a>
-    <div class="t-meta"><div class="tt" id="t-title">Nothing playing</div><div class="ta" id="t-artist">Pick an album to start</div></div>
-    <div class="t-q" id="t-q"></div>
-    <div class="volbox t-vol" id="t-vol" hidden></div>
-    <button class="t-chip" id="t-zone" aria-haspopup="dialog" aria-label="Zone"><svg class="icon"><use href="#i-speaker"/></svg><span id="t-zone-name"></span></button>
-    <button class="t-chip" id="t-volchip" aria-haspopup="dialog" aria-label="Volume and zone controls"><svg class="icon"><use href="#i-vol"/></svg><span id="t-vol-n"></span></button>
-    <div class="t-ctl">
-      <button id="b-prev" aria-label="Previous"><svg class="icon"><use href="#i-prev"/></svg></button>
-      <button id="b-play" class="play" aria-label="Play"><svg class="icon"><use href="#i-play"/></svg></button>
-      <button id="b-next" aria-label="Next"><svg class="icon"><use href="#i-next"/></svg></button>
-    </div>
+  <a class="t-cover" href="#/now" aria-label="Open Now Playing"><img class="t-art" id="t-art" alt=""></a>
+  <div class="t-meta"><div class="tt" id="t-title">Nothing playing</div><div class="ta" id="t-artist">Pick an album to start</div></div>
+  <div class="t-ctl">
+    <button id="b-prev" aria-label="Previous"><svg class="icon"><use href="#i-prev"/></svg></button>
+    <button id="b-play" class="play" aria-label="Play"><svg class="icon"><use href="#i-play"/></svg></button>
+    <button id="b-next" aria-label="Next"><svg class="icon"><use href="#i-next"/></svg></button>
   </div>
   <div class="t-wave"><span id="t-pos">0:00</span><canvas id="t-wave" aria-label="Seek" role="slider" tabindex="0"></canvas><span id="t-dur">0:00</span></div>
+  <div class="t-q" id="t-q"></div>
+  <button class="t-zone" id="t-zone" aria-haspopup="dialog"><span id="t-zone-name"></span><span id="t-vol-n"></span></button>
+  <a class="ib t-queue" href="#/queue" data-nav="queue" aria-label="Queue" title="Queue"><svg class="icon"><use href="#i-queue"/></svg></a>
 </section>
 
 <nav class="tabbar" aria-label="Main">
-  <a href="#/" data-nav="home"><svg class="icon"><use href="#i-home"/></svg>Home</a>
-  <a href="#/library" data-nav="lib"><svg class="icon"><use href="#i-lib"/></svg>Library</a>
-  <a href="#/versions" data-nav="versions"><svg class="icon"><use href="#i-vers"/></svg>Versions</a>
-  <a href="#/queue" data-nav="queue"><svg class="icon"><use href="#i-queue"/></svg>Queue</a>
-  <a href="#/now" data-nav="now"><svg class="icon"><use href="#i-now"/></svg>Playing</a>
+  <a href="#/" data-nav="home">Home</a>
+  <a href="#/library" data-nav="lib">Library</a>
+  <a href="#/versions" data-nav="versions">Versions</a>
 </nav>
 
 <div class="zpanel" id="zpanel" role="dialog" aria-label="Zone controls" hidden></div>

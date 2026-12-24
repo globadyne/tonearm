@@ -180,10 +180,10 @@ variable (as in Docker) are shown read-only in the app. Defaults: music in your 
 | `TONEARM_HOST` | auto | LAN address endpoints use to fetch audio |
 | `TONEARM_RENDERERS` | | Extra DLNA renderer description URLs |
 | `TONEARM_RESCAN` | `3600` | Seconds between automatic rescans (0 = off) |
-| `TONEARM_SCAN_WORKERS` | `4` | Parallel tag readers. About 2 per hard drive is a good start |
-| `TONEARM_ANALYSIS_WORKERS` | `2` | Parallel waveform/DR jobs (0 = only analyse what's playing) |
+| `TONEARM_SCAN_WORKERS` | auto | Parallel tag readers: one per core, 4 to 12. About 2 per hard drive is a good number |
+| `TONEARM_ANALYSIS_WORKERS` | auto | Parallel waveform/DR jobs: half the cores, up to 8 (0 = only analyse what's playing) |
 | `TONEARM_DB_CACHE_MB` | `512` | SQLite page cache; the database is also memory-mapped |
-| `TONEARM_RAM_CACHE_MB` | `2048` | RAM cache for the current and next tracks (0 = off) |
+| `TONEARM_RAM_CACHE_MB` | auto | Memory for the queue: a quarter of what's free at start, up to 32 GB (0 = off) |
 
 ### Performance at your scale (9 TB, 60k tracks)
 
@@ -196,9 +196,10 @@ for the phone), and search and album pages are near-instant.
 - Waveform/DR analysis decodes every file once, so it reads the full 9 TB in the
   background: roughly a day, limited by the drives. The playing track and the
   next two jump the queue, so their waveforms appear within seconds anyway.
-- With RAM to spare, `TONEARM_RAM_CACHE_MB=4096` or more is fine. Upcoming tracks
-  are read into memory when a track starts, so a seeking or spun-down drive can
-  never delay a gapless transition. Served bytes are identical to the files.
+- The queue is read into memory in playing order: the next two tracks at once, the
+  rest after a few seconds of listening, as far as `TONEARM_RAM_CACHE_MB` goes. A
+  seeking or spun-down drive can't delay a gapless transition, and the drives can
+  sleep while an album plays. Served bytes are identical to the files.
 - An unmounted drive or offline share is detected and its albums (and their
   provenance) are kept, not deleted. Settings shows which folders were missing.
 - Network: DSD512 needs about 6 MB/s, a small fraction of a gigabit link.

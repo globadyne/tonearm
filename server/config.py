@@ -103,14 +103,67 @@ RESCAN_INTERVAL = int(os.environ.get("TONEARM_RESCAN", "3600"))
 # e.g. "http://192.168.1.50:49152/description.xml" (comma-separated)
 RENDERERS = [u.strip() for u in os.environ.get("TONEARM_RENDERERS", "").split(",") if u.strip()]
 
-# Performance. Tag reads in parallel (raise for SSD/RAID, keep low for single HDDs),
-# background waveform/DR workers, and SQLite page cache in MB.
-_cpus = os.cpu_count() or 4
-SCAN_WORKERS = int(os.environ.get("TONEARM_SCAN_WORKERS", "4"))
-ANALYSIS_WORKERS = int(os.environ.get("TONEARM_ANALYSIS_WORKERS", str(min(2, _cpus))))
-DB_CACHE_MB = int(os.environ.get("TONEARM_DB_CACHE_MB", "512"))
-# RAM cache for upcoming tracks, so HDD seeks/spin-up never delay a transition (0 = off)
-RAM_CACHE_MB = int(os.environ.get("TONEARM_RAM_CACHE_MB", "2048"))
+# Performance. Anything unset (or "auto") is sized from this computer's cores and
+# free memory; a number is used as given.
+def _env_number(name: str, auto: int) -> int:
+    v = os.environ.get(name, "").strip().lower()
+    return auto if v in ("", "auto") else int(v)
+
+
+def cores() -> int:
+    """Cores this process may use (Docker's CPU pinning counts)."""
+    try:
+        return len(os.sched_getaffinity(0)) or 1
+    except (AttributeError, OSError):
+        return os.cpu_count() or 4
+
+
+def free_memory_mb() -> int | None:
+    """Memory that can be used without pushing anything else out, in MB, within
+    the container's own limit when it has one. None if it can't be told."""
+    free = None
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                free = int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    for limit, used in (("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+                        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes")):
+        try:
+            cap, now = Path(limit).read_text().strip(), int(Path(used).read_text())
+            if cap != "max" and int(cap) < 1 << 60:
+                left = max(0, int(cap) - now) >> 20
+                free = left if free is None else min(free, left)
+        except (OSError, ValueError):
+            pass
+    if free is None and sys.platform == "win32":
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + \
+                       [(n, ctypes.c_ulonglong) for n in ("total", "free", "tp", "fp", "tv", "fv", "xv")]
+        st = Status()
+        st.length = ctypes.sizeof(st)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            free = st.free >> 20
+    return free
+
+
+def auto_ram_cache_mb(free: int | None) -> int:
+    """A quarter of the free memory, at most 32 GB: about 30 albums of 24/96.
+    2 GB when the free memory can't be told."""
+    return 2048 if free is None else max(256, min(32768, free // 4))
+
+
+# Tags read in parallel (more suits SSD/RAID, fewer a single hard drive), background
+# waveform/DR jobs, and SQLite's page cache in MB.
+SCAN_WORKERS = _env_number("TONEARM_SCAN_WORKERS", max(4, min(12, cores())))
+ANALYSIS_WORKERS = _env_number("TONEARM_ANALYSIS_WORKERS", max(min(2, cores()), min(8, cores() // 2)))
+DB_CACHE_MB = _env_number("TONEARM_DB_CACHE_MB", 512)
+# Memory for the queue: tracks are read ahead of time, so a drive that is busy or
+# asleep never delays one (0 = off)
+RAM_CACHE_MB = _env_number("TONEARM_RAM_CACHE_MB", auto_ram_cache_mb(free_memory_mb()))
 
 
 def _find_ffmpeg() -> str:

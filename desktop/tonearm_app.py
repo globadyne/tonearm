@@ -277,7 +277,7 @@ def run_window():
 
     api = WindowApi()
     win = webview.create_window("Tonearm", server_url(), width=1320, height=860, min_size=(900, 600),
-                                background_color="#1c1713", text_select=True, js_api=api)
+                                background_color="#17191b", text_select=True, js_api=api)
     api._win = win
     # a persistent profile keeps your theme and zone choice between launches
     webview.start(private_mode=False, storage_path=str(DATA / "window"))
@@ -296,14 +296,14 @@ def _mac_dock_icon():
 
 
 CHOOSER_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
-:root{color-scheme:dark} body{margin:0;background:#1c1713;color:#ede4d6;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;padding:26px}
-h1{font-size:24px;margin:0 0 6px} p{color:#a8998a;margin:0 0 16px}
-.opt{display:flex;gap:12px;align-items:center;padding:12px 14px;border:1px solid #463a30;border-radius:14px;margin-bottom:8px;cursor:pointer;background:#2a231d}
-.opt:hover{background:#352c25} .opt input{accent-color:#f0b54a}
-.opt b{display:block} .opt small{color:#a8998a}
-.row{display:flex;gap:8px;margin-top:4px} input[type=text]{flex:1;background:#2a231d;border:1px solid #463a30;border-radius:999px;color:#ede4d6;padding:9px 14px;font:inherit}
-button{border-radius:999px;padding:9px 18px;font:inherit;border:1px solid #463a30;background:#2a231d;color:#ede4d6;cursor:pointer}
-button.primary{background:#f0b54a;border-color:#f0b54a;color:#1c1713;font-weight:600}
+:root{color-scheme:dark} body{margin:0;background:#17191b;color:#eceae4;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;padding:26px}
+h1{font-size:24px;margin:0 0 6px} p{color:#a5a59f;margin:0 0 16px}
+.opt{display:flex;gap:12px;align-items:center;padding:12px 14px;border:1px solid #34393c;border-radius:2px;margin-bottom:8px;cursor:pointer;background:#202326}
+.opt:hover{background:#2b2f32} .opt input{accent-color:#eceae4}
+.opt b{display:block} .opt small{color:#a5a59f}
+.row{display:flex;gap:8px;margin-top:4px} input[type=text]{flex:1;background:#202326;border:1px solid #34393c;border-radius:2px;color:#eceae4;padding:9px 14px;font:inherit}
+button{border-radius:2px;padding:9px 18px;font:inherit;border:1px solid #34393c;background:#202326;color:#eceae4;cursor:pointer}
+button.primary{background:#eceae4;border-color:#eceae4;color:#17191b;font-weight:600}
 .foot{display:flex;justify-content:flex-end;gap:8px;margin-top:18px} #msg{color:#d4877e;min-height:20px;font-size:14px}
 </style></head><body>
 <h1>Library server</h1>
@@ -399,7 +399,7 @@ def run_chooser():
 
     api = Api()
     api._win = webview.create_window("Tonearm: Library server", html=CHOOSER_HTML, js_api=api,
-                                    width=520, height=560, resizable=False, background_color="#1c1713")
+                                    width=520, height=560, resizable=False, background_color="#17191b")
     webview.start()
     sys.stdout.flush()
     os._exit(0)          # never linger after the window is gone (stray threads)

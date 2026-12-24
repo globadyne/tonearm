@@ -1268,6 +1268,47 @@ class Library:
         out["tracks"] = self._tracks_where("album_id=?", (album_id,))
         out["curation"] = self.curation(out["id"])
         out["work_title"] = split_edition(out["title"])[0]
+        out["siblings"] = self._version_rows("WHERE a.work_id=?", (out["work_id"],)) if out["versions"] > 1 else []
+        return out
+
+    # what the library page needs of each version, with the curator's own entries
+    # taking the place of what tags and folder names say
+    def _version_rows(self, where="", args=()):
+        cur = "CASE WHEN c.data IS NULL THEN NULL ELSE NULLIF(json_extract(c.data, '$.{}'), '') END"
+        rows = self._q(f"""SELECT a.id, a.work_id, a.title, a.album_artist, a.artist_key, a.year, a.original_year,
+            a.edition, a.best_format, a.source_media, a.dr, a.added, a.has_art, a.art_v,
+            COALESCE({cur.format('pressing.label')}, a.label) label,
+            COALESCE({cur.format('pressing.catalog')}, a.catalog) catalog,
+            COALESCE({cur.format('pressing.year')}, a.year) vyear,
+            {cur.format('source_media')} medium, COALESCE(c.preferred, 0) preferred
+            FROM albums a LEFT JOIN curation c ON c.album_id=a.id {where}
+            ORDER BY COALESCE(a.year, 9999), a.best_format, a.id""", args)
+        for r in rows:
+            detected = r.pop("source_media")
+            r["medium"] = r["medium"] or (detected.split(" → ")[-1] if detected else None)
+            try:
+                r["vyear"] = int(str(r["vyear"])[:4]) if r["vyear"] else None
+            except ValueError:
+                pass
+        return rows
+
+    def works(self) -> list[dict]:
+        """Every work once, with its versions: the whole library page in one go."""
+        by: dict[str, dict] = {}
+        for v in self._version_rows():
+            w = by.setdefault(v.pop("work_id"), {"versions": []})
+            w["versions"].append(v)
+        out = []
+        for wid, w in by.items():
+            vs = w["versions"]
+            lead = next((v for v in vs if v["preferred"]), None) or vs[0]
+            out.append({"id": wid, "title": work_title(vs), "artist": lead["album_artist"], "key": lead["artist_key"],
+                        "year": min((v["original_year"] or v["year"] for v in vs if v["original_year"] or v["year"]), default=None),
+                        "added": max(v["added"] or 0 for v in vs),
+                        "versions": [{k: x for k, x in v.items() if x not in (None, "", 0)
+                                      and k not in ("album_artist", "artist_key", "original_year", "added", "year")}
+                                     for v in vs]})
+        out.sort(key=lambda w: ((w["artist"] or "").lower(), w["year"] or 9999, w["title"].lower()))
         return out
 
     def _tracks_where(self, where, args, limit: int | None = None):

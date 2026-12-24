@@ -27,11 +27,13 @@ services:
       TONEARM_DATA: /data
       # Rescan every hour for new albums (seconds; 0 = only when you press Rescan)
       TONEARM_RESCAN: "3600"
-      # Tuning for a big library on spinning disks with the database on SSD
-      TONEARM_SCAN_WORKERS: "8"
-      TONEARM_ANALYSIS_WORKERS: "4"
-      TONEARM_DB_CACHE_MB: "512"
-      TONEARM_RAM_CACHE_MB: "2048"
+      # "auto" sizes these from the server's cores and free memory. The queue is
+      # read into RAM ahead of time: auto takes a quarter of what's free, up to 32 GB.
+      # Numbers work too (MB, or jobs at once).
+      TONEARM_SCAN_WORKERS: "auto"
+      TONEARM_ANALYSIS_WORKERS: "auto"
+      TONEARM_DB_CACHE_MB: "auto"
+      TONEARM_RAM_CACHE_MB: "auto"
       # Address players and renderers use to reach this server; empty = detect.
       # Set it if Unraid has several interfaces (e.g. br0 and a VPN).
       TONEARM_HOST: ""

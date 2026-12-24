@@ -11,10 +11,12 @@ const store = {
 
 const S = {
   zones: {}, zoneId: store.get("zone", null), stats: null, media: [],
-  peaks: new Map(), verify: {}, lib: store.get("lib", { fmt: "", sort: "artist", group: false }),
+  peaks: new Map(), verify: {}, lib: store.get("lib", { f: null, sort: "artist" }), nav: 0,
 };
 
 async function api(path, opts = {}) {
+  // something was edited: pages wait for the server's new copy instead of showing the old one
+  if (opts.method && opts.method !== "GET" && !path.startsWith("/api/zones/")) pages.changed();
   const res = await fetch(path, {
     ...opts, headers: { "Content-Type": opts.raw ? "text/plain" : "application/json" },
     body: opts.body === undefined ? undefined : opts.raw ? opts.body : JSON.stringify(opts.body),
@@ -48,8 +50,8 @@ const artistHref = (name) => `#/artist/${encodeURIComponent(name || "")}`;
 const albumHref = (id) => `#/album/${encodeURIComponent(id)}`;
 const artistLink = (name, cls = "lnk") => name ? `<a class="${cls}" href="${artistHref(name)}">${esc(name)}</a>` : "";
 const albumLink = (id, title, cls = "lnk") => id ? `<a class="${cls}" href="${albumHref(id)}">${esc(title)}</a>` : esc(title || "");
-/* "artist — album" for a track: both clickable (the artist page uses the album artist) */
-const trackSub = (t) => `${artistLink(t.album_artist || t.artist)}${t.album ? ` — ${albumLink(t.album_id, t.album)}` : ""}`;
+/* "artist, album" for a track: both clickable (the artist page uses the album artist) */
+const trackSub = (t) => `${artistLink(t.album_artist || t.artist)}${t.album ? `, ${albumLink(t.album_id, t.album)}` : ""}`;
 const art = (id, size = "s", v = "") => `/art/${encodeURIComponent(id)}?size=${size}${v ? `&v=${v}` : ""}`;
 const cover = (a, size = "s", cls = "cover") => a.has_art
   ? `<img class="${cls}" src="${art(a.id || a.album_id, size, a.art_v)}" alt="" loading="lazy">`
@@ -60,6 +62,148 @@ const lineageHTML = (steps) => {
   return `<div class="lineage" aria-label="Lineage">${s.map((x, i) =>
     `${i ? '<span class="arr" aria-hidden="true">→</span>' : ""}<span class="step">${esc(x.medium)}${x.equipment ? `<small>${esc(x.equipment)}</small>` : ""}</span>`).join("")}</div>`;
 };
+
+/* ---------------- pages at once ----------------
+   Every page is drawn from the last copy this browser has, straight away, while
+   the server is asked for a new one; it's drawn again only if something changed. */
+const GONE = Symbol("another page was opened meanwhile");
+const pages = {
+  mem: new Map(), going: new Map(), idb: null,
+  store() {
+    return this.idb ||= new Promise((ok) => {
+      try {
+        const q = indexedDB.open("tonearm", 1);
+        q.onupgradeneeded = () => q.result.createObjectStore("pages");
+        q.onsuccess = () => ok(q.result); q.onerror = () => ok(null); q.onblocked = () => ok(null);
+      } catch { ok(null); }
+    });
+  },
+  async read(path) {
+    const db = await this.store();
+    if (!db) return null;
+    const text = await new Promise((ok) => {
+      try { const q = db.transaction("pages").objectStore("pages").get(path); q.onsuccess = () => ok(q.result); q.onerror = () => ok(null); } catch { ok(null); }
+    });
+    if (!text || this.mem.has(path)) return this.mem.get(path) || null;
+    try { const hit = { text, data: JSON.parse(text), at: -1e9 }; this.mem.set(path, hit); return hit; } catch { return null; }
+  },
+  async keep(path, text) {
+    const db = await this.store();
+    if (!db) return;
+    try {
+      const st = db.transaction("pages", "readwrite").objectStore("pages");
+      st.put(text, path);
+      const n = st.count(); n.onsuccess = () => { if (n.result > 600) st.clear(); };
+    } catch {}
+  },
+  ask(path) {
+    if (this.going.has(path)) return this.going.get(path);
+    const p = (async () => {
+      const res = await fetch(path);
+      const text = await res.text();
+      if (!res.ok) { let msg = text; try { msg = JSON.parse(text).detail || text; } catch {} throw new Error(msg || res.statusText); }
+      const old = this.mem.get(path);
+      if (old && old.text === text) { old.at = performance.now(); old.changed = false; return old; }
+      const hit = { text, data: JSON.parse(text), at: performance.now() };
+      this.mem.set(path, hit); this.keep(path, text);
+      return hit;
+    })().finally(() => this.going.delete(path));
+    this.going.set(path, p);
+    return p;
+  },
+  changed() { for (const h of this.mem.values()) h.changed = true; },      // edited here: wait for the new copy
+};
+/* The data for a page. `again` redraws it if the server's copy turns out to differ. */
+async function load(path, again) {
+  const seq = S.nav;
+  const hit = pages.mem.get(path) || await pages.read(path);
+  if (S.nav !== seq) throw GONE;
+  if (hit && !hit.changed && performance.now() - hit.at < 2500) return hit.data;
+  const ask = pages.ask(path);
+  if (!hit || hit.changed) {
+    const now = await ask.catch((e) => { if (hit) return hit; throw e; });
+    if (S.nav !== seq) throw GONE;
+    return now.data;
+  }
+  ask.then((now) => { if (now !== hit && S.nav === seq && again && !midEdit()) Promise.resolve(again()).catch(() => {}); }).catch(() => {});
+  return hit.data;
+}
+const midEdit = () => !!S.editing || !!view.querySelector("details.menu[open]") || (view.contains(document.activeElement) && document.activeElement.matches("input, textarea, select"));
+view.addEventListener("input", (e) => { if (e.target.closest("#prov")) S.editing = true; });
+// what you're about to open is fetched as you point at it or press it
+const ahead = (e) => {
+  const m = e.target.closest?.('a[href^="#/album/"]')?.getAttribute("href").match(/^#\/album\/(.+)$/);
+  if (!m) return;
+  const path = `/api/album/${m[1]}`, hit = pages.mem.get(path);
+  if (!hit) pages.ask(path).catch(() => {});
+};
+document.addEventListener("pointerover", ahead, { passive: true });
+document.addEventListener("pointerdown", ahead, { passive: true });
+
+/* ---------------- colour from the cover ---------------- */
+const COL = { map: store.get("colours", {}), wait: new Map() };
+function coverColour(id, v) {
+  const key = `${id}|${v || ""}`;
+  if (COL.map[key]) return COL.map[key];
+  if (!COL.wait.has(key)) COL.wait.set(key, new Promise((ok) => {
+    const im = new Image();
+    im.onerror = () => ok(null);
+    im.onload = () => { try { const c = document.createElement("canvas"), n = 32; c.width = c.height = n; const x = c.getContext("2d", { willReadFrequently: true });
+      x.drawImage(im, 0, 0, n, n); const got = mainHue(x.getImageData(0, 0, n, n).data);
+      if (Object.keys(COL.map).length > 4000) COL.map = {};
+      COL.map[key] = got; store.set("colours", COL.map); ok(got); } catch { ok(null); } };
+    im.src = art(id, "s", v);
+  }));
+  return COL.wait.get(key);
+}
+/* The hue most of the colour in a picture has, and how colourful it is, in OKLCH.
+   Skin, paper and print yellows count for less than a real colour does. */
+function mainHue(px) {
+  const lin = (c) => (c /= 255) <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  const bins = Array.from({ length: 24 }, () => [0, 0, 0]);
+  let n = 0;
+  for (let i = 0; i < px.length; i += 4) {
+    const r = lin(px[i]), g = lin(px[i + 1]), b = lin(px[i + 2]);
+    const l = Math.cbrt(.4122 * r + .5363 * g + .0815 * b), m = Math.cbrt(.2119 * r + .6807 * g + .1074 * b), s = Math.cbrt(.0883 * r + .2817 * g + .63 * b);
+    const A = 1.978 * l - 2.4286 * m + .4506 * s, B = .026 * l + .7828 * m - .8087 * s, C = Math.hypot(A, B);
+    n++;
+    if (C < .02) continue;
+    const bin = bins[Math.floor(((Math.atan2(B, A) / Math.PI * 180 + 360) % 360) / 15) % 24];
+    bin[0] += A; bin[1] += B; bin[2] += C;
+  }
+  let best = 0, top = -1;
+  for (let i = 0; i < 24; i++) { const w = bins[i][2] + .5 * (bins[(i + 1) % 24][2] + bins[(i + 23) % 24][2]); if (w > best) { best = w; top = i; } }
+  if (top < 0) return [80, .004];
+  const [A, B] = [bins[top][0] + bins[(top + 1) % 24][0] + bins[(top + 23) % 24][0], bins[top][1] + bins[(top + 1) % 24][1] + bins[(top + 23) % 24][1]];
+  return [Math.round((Math.atan2(B, A) / Math.PI * 180 + 360) % 360), +Math.min(.05, .004 + 1.1 * best / n).toFixed(4)];
+}
+/* Give an element (a page, a band, the player bar) its cover's colour; null takes it away */
+function tint(el, id, v) {
+  const key = id ? `${id}|${v || ""}` : "";
+  if (el.dataset.tint === key) return;
+  el.dataset.tint = key;
+  const put = (c) => {
+    if (el.dataset.tint !== key) return;
+    el.classList.toggle("tint", !!c);
+    if (c) { el.style.setProperty("--ch", c[0]); el.style.setProperty("--cc", c[1]); }
+    if (el === document.body) themeColour();
+  };
+  if (!id) return put(null);
+  const c = coverColour(id, v);
+  c instanceof Promise ? c.then(put) : put(c);
+}
+function themeColour() {
+  document.querySelector('meta[name="theme-color"]').setAttribute("content", getComputedStyle(document.body).backgroundColor);
+}
+
+/* ---------------- naming versions ---------------- */
+const MEDIUM = { Vinyl: "LP", "Reel-to-reel": "Tape", "DVD-Audio": "DVD-A", Digital: "Download", Shellac: "78" };
+const FILTER = { "Reel-to-reel": "Tape", Digital: "Download" };
+const quality = (f) => (f || "").replace(/^(FLAC|ALAC|WAV|AIFF|PCM|APE|WavPack|WV) /i, "");
+const medium = (v) => MEDIUM[v.medium] || v.medium || quality(v.best_format) || "File";
+const verName = (v) => [medium(v), v.vyear].filter(Boolean).join(" ");
+const verArt = (v) => ({ id: v.id, has_art: v.has_art, art_v: v.art_v, title: v.title });
+const bestFirst = (vs, ok) => [...vs].sort((a, b) => (ok ? ok(b) - ok(a) : 0) || (b.preferred || 0) - (a.preferred || 0));
 
 /* ---------------- zones & transport ---------------- */
 const zone = () => S.zones[S.zoneId] || null;
@@ -107,8 +251,12 @@ function openZones(reason) {
 function closeZones() { $("#sheet-bg").classList.remove("open"); $("#sheet").classList.remove("open", "wide"); }
 $("#sheet-bg").onclick = closeZones;
 $("#zone-btn").onclick = () => openZones();
-$("#t-zone").onclick = () => openZones();
-$("#t-volchip").onclick = (e) => { e.stopPropagation(); openZonePanel(); };
+$("#t-zone").onclick = (e) => { e.stopPropagation(); zone() ? openZonePanel() : openZones(); };
+// on a phone the whole bar opens Now Playing
+$("#transport").addEventListener("click", (e) => {
+  if (e.target.closest("button, canvas") || !matchMedia("(max-width: 899px)").matches) return;
+  e.preventDefault(); location.hash = "#/now";
+}, true);
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeZones(); });
 
 function zoneSubtitle(z) {
@@ -167,8 +315,6 @@ async function peaksFor(trackId) {
   } catch { S.peaks.delete(trackId); return null; }
 }
 
-function cssVar(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
-
 /* The waveform is the scrubber: played part in amber, the rest muted. */
 function drawWave(canvas, peaks, progress) {
   const dpr = window.devicePixelRatio || 1;
@@ -179,7 +325,7 @@ function drawWave(canvas, peaks, progress) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
   const bar = h > 60 ? 3 : 2, gap = 1, n = Math.floor(w / (bar + gap));
-  const played = cssVar("--amber"), rest = cssVar("--wave-bg");
+  const css = getComputedStyle(canvas), played = css.borderTopColor, rest = css.color;     // resolved, whatever the page's tint
   const mid = h / 2;
   for (let i = 0; i < n; i++) {
     let v = 0.06;
@@ -214,7 +360,12 @@ async function renderTransport() {
   const z = zone(), t = z?.now_playing;
   // title opens the album, the artist opens the artist page
   $("#t-title").innerHTML = t ? albumLink(t.album_id, t.title) : z ? "Nothing playing" : "No zone selected";
-  $("#t-artist").innerHTML = t ? trackSub(t) : z ? esc(z.name) : "Tap the speaker icon to choose a zone";
+  const sub = (v) => { $("#t-artist").innerHTML = t ? `${albumLink(t.album_id, v?.work_title || t.album)}${v ? `, ${esc(albumVer(v))}` : ""}` : z ? esc(z.name) : "Choose one with the speaker button"; };
+  const known = t && pages.mem.get(`/api/album/${encodeURIComponent(t.album_id)}`)?.data;
+  sub(known);
+  if (S.playingAlbum !== (t?.album_id || null)) { S.playingAlbum = t?.album_id || null; markPlaying(); }
+  if (known || !t) tint($("#transport"), known?.has_art ? known.id : null, known?.art_v);
+  if (t && !known) playingVersion(t).then((v) => { if (v && zone()?.now_playing?.id === t.id) renderTransport(); });
   // problems at the endpoint (device refused a format, player not responding) show here
   $("#t-artist").classList.toggle("t-error", !!z?.error);
   if (z?.error) $("#t-artist").textContent = z.error;
@@ -224,11 +375,12 @@ async function renderTransport() {
   const playing = z?.state === "playing" || z?.state === "buffering";
   $("#b-play use").setAttribute("href", playing ? "#i-pause" : "#i-play");
   $("#b-play").setAttribute("aria-label", playing ? "Pause" : "Play");
+  $("#b-play").classList.toggle("playing", playing);
   const npPlay = $("#np-play");
   if (npPlay) { npPlay.querySelector("use").setAttribute("href", playing ? "#i-pause" : "#i-play"); npPlay.setAttribute("aria-label", playing ? "Pause" : "Play"); }
   const sp = z?.signal_path;
+  $("#t-q").className = `t-q ${sp?.quality === "bit-perfect" ? "q-bp" : sp?.quality === "converted" ? "q-conv" : ""}`;
   $("#t-q").innerHTML = sp ? `<span class="lamp ${esc(sp.quality)}"></span>${esc(pathLabel(sp))}` : "";
-  renderVolume($("#t-vol"), z);
   renderChips(z);
   renderPosition();
   if (t && t.id !== lastWaveTrack) { lastWaveTrack = t.id; await peaksFor(t.id); renderPosition(); }
@@ -236,22 +388,14 @@ async function renderTransport() {
 const pathLabel = (sp) => qualityLabel(sp?.quality) + (sp?.verified && sp.quality === "bit-perfect" ? ", verified" : "");
 const qualityLabel = (q) => ({ "bit-perfect": "Bit-perfect", lossless: "Lossless", converted: "Converted", upsampled: "Upsampled", eq: "EQ", compare: "Comparing" }[q] || "");
 
-/* ---------- the bar's zone and volume chips, and the zone panel (as Roon) ---------- */
+/* ---------- the bar's zone and volume, and the zone panel ---------- */
 function volShort(v) {
   if (!v || v.value == null) return "";
   return v.unit === "dB" ? (Math.round(v.value * 10) / 10).toFixed(Math.abs(v.step) < 1 ? 1 : 0) : String(Math.round(v.value));
 }
 function renderChips(z) {
-  const zc = $("#t-zone"), vc = $("#t-volchip");
-  if (!zc) return;
-  zc.querySelector("use").setAttribute("href", "#" + zoneIcon(z?.kind));
-  $("#t-zone-name").textContent = z ? z.name : "Choose zone";
-  zc.title = z ? `Playing to ${z.name}. Choose another zone` : "Choose a zone";
-  const v = z?.vol;
-  vc.hidden = !z;
-  $("#t-vol-n").textContent = v ? (z.muted ? "Muted" : volShort(v)) : "";
-  vc.classList.toggle("muted", !!z?.muted);
-  vc.title = v ? `Volume ${volText(v, v.value)}` : "Zone controls";
+  $("#t-zone-name").textContent = zoneLine(z);
+  $("#t-zone").title = z ? "Volume, zone, sleep timer and DSP" : "Choose a zone";
   if (!$("#zpanel").hidden) renderZonePanel(true);
 }
 
@@ -305,7 +449,8 @@ async function renderZonePanel(update) {
     return;
   }
   el.innerHTML = `<div class="zp-head"><svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg><b>${esc(z.name)}</b>
-      <span class="faint small">${esc(z.details?.model || "")}</span>${powerLabel(z) ? `<span class="faint small">· ${esc(powerLabel(z))}</span>` : ""}</div>${actions}<div class="zp-body">${body}</div>`;
+      <span class="faint small">${esc(z.details?.model || "")}</span>${powerLabel(z) ? `<span class="faint small">· ${esc(powerLabel(z))}</span>` : ""}
+      <button class="link-btn" data-zp="zones" style="margin-left:auto;min-height:32px">Change zone</button></div>${actions}<div class="zp-body">${body}</div>`;
   bindZonePanel(el, z);
 }
 
@@ -314,6 +459,7 @@ function bindZonePanel(el, z) {
   el.querySelectorAll("[data-zp]").forEach((b) => b.onclick = async (e) => {
     const a = b.dataset.zp;
     if (a === "settings") { closeZonePanel(); return; }
+    if (a === "zones") { closeZonePanel(); openZones(); return; }
     if (a === "up" || a === "down") { zoneControl(z.id, "volume_step", a === "up" ? 1 : -1); return; }
     if (a === "mute") { zoneControl(z.id, "mute", !z.muted); return; }
     if (a === "power") {
@@ -374,7 +520,7 @@ document.addEventListener("click", (e) => {
   const el = $("#zpanel");
   // composedPath: the button clicked may have been redrawn (detached) by then
   const path = e.composedPath();
-  if (el && !el.hidden && !path.includes(el) && !path.some((n) => n.id === "t-volchip")) closeZonePanel();
+  if (el && !el.hidden && !path.includes(el) && !path.some((n) => n.id === "t-zone" || n.dataset?.zpOpen != null)) closeZonePanel();
 });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeZonePanel(); });
 
@@ -500,10 +646,9 @@ async function openArtPicker(albumId) {
     : `<p>No images were found in this album's folders or tags. Add a cover image to the folder and rescan.</p>`}
     <div class="actions">${chosen ? `<button class="btn" id="art-auto">Use automatic pick</button>` : ""}<button class="btn ghost" id="art-close">Close</button></div>`;
   const apply = async (source) => {
-    const { art_v } = await api(`/api/album/${encodeURIComponent(albumId)}/art`, { method: "PUT", body: { source } });
+    await api(`/api/album/${encodeURIComponent(albumId)}/art`, { method: "PUT", body: { source } });
     closeZones(); toast(source ? "Cover updated" : "Back to the automatic pick");
-    view.querySelectorAll(".album-head .cover").forEach((img) => { if (img.tagName === "IMG") img.src = art(albumId, "l", art_v); });
-    if (!view.querySelector(".album-head img.cover")) route();
+    route();
   };
   sheet.querySelectorAll(".art-opt").forEach((b) => b.onclick = () => apply(b.dataset.src));
   $("#art-auto") && ($("#art-auto").onclick = () => apply(null));
@@ -743,7 +888,7 @@ function connect() {
       if (m.zone.id === S.zoneId) {
         renderZoneButton(); renderTransport();
         if (cmpOpen()) renderCompare();
-        renderVolume($("#np-vol"), m.zone); renderVolume($("#sheet-vol"), m.zone);
+        renderVolume($("#sheet-vol"), m.zone);
         const page = location.hash;
         if (page.startsWith("#/now") || page.startsWith("#/queue") ||
             (prev && prev.now_playing?.id !== m.zone.now_playing?.id)) refreshLive();
@@ -757,9 +902,10 @@ function connect() {
       S.peaks.delete(m.track_id);
       if (zone()?.now_playing?.id === m.track_id) peaksFor(m.track_id).then(renderPosition);
     } else if (m.type === "library") {
-      S.stats = m.stats; railStats();
+      S.stats = m.stats;
+      for (const h of pages.mem.values()) h.at = -1e9;        // may be out of date: ask again, showing them meanwhile
       // a scan finished: refresh library-style pages so new albums appear without a reload
-      if (/^(#\/?)?$|^#\/(library|versions|artists)\b/.test(location.hash) && !document.querySelector(".sheet.open")) route();
+      if (/^(#\/?)?$|^#\/(library|versions|artists?)\b/.test(location.hash) && !document.querySelector(".sheet.open")) refresh();
     } else if (m.type === "verify") {
       S.verify[m.track_id] = m.result;
       const el = document.querySelector(`[data-verify="${m.track_id}"]`);
@@ -859,7 +1005,7 @@ function renderZones() {
   setNav("zones");
   const zs = Object.values(S.zones).sort(zoneOrder);
   const card = zoneCard;
-  view.innerHTML = `<h1 style="margin:10px 0 4px">Zones</h1>
+  view.innerHTML = `<h1>Zones</h1>
     <p class="muted" style="margin:0 0 16px">Everything playing in the house. Control any zone from here, or pick one to control everywhere else.</p>
     ${zs.length ? `<div class="zone-grid">${zs.map(card).join("")}</div>` : `<div class="empty"><p>No zones yet. DLNA renderers like the Eversolo and Apple TVs are found on your network; Windows PCs and phones appear once Tonearm runs on them.</p></div>`}`;
   bindZoneCards(view, renderZones);
@@ -889,41 +1035,31 @@ function greeting() {
 }
 async function renderHome() {
   setNav("home");
-  const mf = await api("/api/music-folders").catch(() => null);
-  if (mf && mf.setup_needed) return renderSetup(mf);
-  view.innerHTML = `<div class="home-head"><h1>${greeting()}</h1><p class="synopsis muted" id="synopsis">Loading…</p><div id="home-status"></div></div>
-    <section class="home-sec"><div class="shelf-head"><h2>Active zones</h2><a class="link-btn" href="#/zones">All zones</a></div><div id="home-zones"></div></section>
-    <div id="home-shelves"></div>
-    <section class="home-sec"><div class="shelf-head"><h2>Your library</h2><a class="link-btn" href="#/library">Open library</a></div><div id="home-lib" class="stat-tiles"></div></section>`;
-  renderHomeZones();
-  const h = await api("/api/home").catch(() => null);
-  if (!h || !$("#synopsis")) return;
-  const w = h.week, L = h.library;
-  const bits = [`<span id="syn-zones"></span>`];
-  bits.push(w.added ? `${pl(w.added, "album")} added this week${w.new_versions ? `, ${w.new_versions} of them new versions` : ""}` : "No new albums this week");
-  if (w.hours) bits.push(`${w.hours} h listened`);
-  $("#synopsis").innerHTML = bits.join(" · ");
-  renderHomeZones();
-  $("#home-status").innerHTML = progressHTML(h.progress);
-  watchProgress($("#home-status"));
+  const h = await load("/api/home", renderHome);
+  if (!h.library.albums) {
+    const mf = await api("/api/music-folders").catch(() => null);
+    if (mf && mf.setup_needed) return renderSetup(mf);
+  }
+  const w = h.week, L = h.library, hours = Math.round((L.seconds || 0) / 3600);
+  const bits = [w.added ? `${pl(w.added, "album")} added this week${w.new_versions ? `, ${w.new_versions} of them new versions` : ""}` : "No new albums this week"];
+  if (w.hours) bits.push(`${w.hours} hours listened`);
   const shelf = (title, list, more) => list.length ? `<section class="home-sec shelf" aria-label="${esc(title)}">
       <div class="shelf-head"><h2>${esc(title)}</h2>${more || ""}</div>
       <div class="shelf-row">${list.map(albumCard).join("")}</div></section>` : "";
-  $("#home-shelves").innerHTML =
-    shelf("New versions", h.new_versions,
-      `<span class="faint small">Another copy of something you already have</span><a class="link-btn" href="#/versions">Compare</a>`) +
-    shelf("Recently added", h.added, `<button class="link-btn" id="see-added">See all</button>`) +
-    shelf("Recently played", h.played);
+  const n = (x) => (x || 0).toLocaleString();
+  const at = [...view.querySelectorAll(".shelf-row")].map((r) => r.scrollLeft);
+  view.innerHTML = `<div class="home-head"><h1>${greeting()}</h1><p class="synopsis muted" id="synopsis"><span id="syn-zones"></span>. ${bits.join(", ")}.</p><div id="home-status"></div></div>
+    <section class="home-sec" style="margin-top:18px"><div id="home-zones"></div></section>
+    ${shelf("Recently played", h.played)}
+    ${shelf("New versions", h.new_versions, `<a class="link-btn" href="#/versions">All versions</a>`)}
+    ${shelf("Recently added", h.added, `<button class="link-btn" id="see-added">See all</button>`)}
+    ${L.albums ? `<section class="home-sec"><p class="lib-line">Your library holds <a href="#/library">${n(L.works)} ${L.works === 1 ? "work" : "works"}</a> in ${n(L.albums)} ${L.albums === 1 ? "version" : "versions"} by <a href="#/artists">${n(L.artists)} ${L.artists === 1 ? "artist" : "artists"}</a>. <a href="#/versions">${n(L.multi_version_works)} ${L.multi_version_works === 1 ? "work" : "works"}</a> ${L.multi_version_works === 1 ? "comes" : "come"} in several versions. That's ${n(hours)} ${hours === 1 ? "hour" : "hours"} of music${L.dsd_tracks ? `, with ${n(L.dsd_tracks)} DSD ${L.dsd_tracks === 1 ? "track" : "tracks"}` : ""}.</p></section>` : ""}`;
+  view.querySelectorAll(".shelf-row").forEach((r, i) => { if (at[i]) r.scrollLeft = at[i]; });
+  renderHomeZones();
+  $("#home-status").innerHTML = progressHTML(h.progress);
+  watchProgress($("#home-status"));
   const see = $("#see-added");
-  if (see) see.onclick = () => { S.lib.sort = "added"; S.lib.fmt = ""; store.set("lib", S.lib); location.hash = "#/library"; };
-  const hours = Math.round((L.seconds || 0) / 3600);
-  const tile = (n, label, href) => `<a class="stat-tile" href="${href}"><b>${(n || 0).toLocaleString()}</b><span>${label}</span></a>`;
-  $("#home-lib").innerHTML = tile(L.albums, L.albums === 1 ? "album" : "albums", "#/library") +
-    tile(L.works, L.works === 1 ? "work" : "works", "#/library") +
-    tile(L.multi_version_works, "with several versions", "#/versions") +
-    tile(L.artists, L.artists === 1 ? "artist" : "artists", "#/artists") +
-    tile(L.dsd_tracks, "DSD tracks", "#/library") +
-    tile(hours, hours === 1 ? "hour of music" : "hours of music", "#/library");
+  if (see) see.onclick = () => { S.lib = { f: null, sort: "added" }; store.set("lib", S.lib); location.hash = "#/library"; };
 }
 
 function refreshLive() {
@@ -936,14 +1072,8 @@ function markPlaying() {
   const id = zone()?.now_playing?.id;
   document.querySelectorAll("[data-track]").forEach((el) => el.classList.toggle("playing", +el.dataset.track === id));
   document.querySelectorAll("td.cell").forEach((el) => el.classList.toggle("now", +el.dataset.track === id));
-}
-
-async function railStats() {
-  try {
-    if (!S.stats) S.stats = (await api("/api/stats")).library;
-    const s = S.stats;
-    $("#rail-stats").innerHTML = `${pl(s.albums, "album")} in ${pl(s.works, "work")}<br>${s.multi_version_works} with several versions<br>${pl(s.tracks, "track")}, ${pl(Math.round((s.seconds || 0) / 3600), "hour")}`;
-  } catch {}
+  document.querySelectorAll(".card[data-w]").forEach((el) => el.classList.toggle("on", !!S.byWork?.get(el.dataset.w)?.versions.some((v) => v.id === S.playingAlbum)));
+  document.querySelectorAll(".fan-v").forEach((el) => el.classList.toggle("on", !!S.playingAlbum && el.getAttribute("href") === albumHref(S.playingAlbum)));
 }
 
 /* ---------------- views ---------------- */
@@ -951,96 +1081,213 @@ async function railStats() {
 document.addEventListener("click", (e) => document.querySelectorAll("details.menu[open]").forEach((m) => { if (!m.contains(e.target)) m.open = false; }));
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") document.querySelectorAll("details.menu[open]").forEach((m) => m.open = false); });
 
-function setNav(name) {
+function setNav(name, coloured) {
   document.body.classList.toggle("on-now", name === "now");   // the big player replaces the bar
+  document.body.classList.toggle("section", /^(#\/?)?$|^#\/(library|versions)$/.test(location.hash));
+  if (!coloured) tint(document.body, null);
   document.querySelectorAll("[data-nav]").forEach((a) =>
     a.dataset.nav === name ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
 }
 
+/* One release on its own (Home shelves, search) */
 function albumCard(a) {
-  const many = a.versions > 1;
+  const v = { medium: a.medium || a.source_media?.split(" → ").pop(), vyear: a.year, best_format: a.best_format };
   return `<div class="card">
-    <a class="card-art" href="${albumHref(a.id)}" aria-label="${esc(a.title)}, ${esc(a.album_artist)}">${cover(a)}${many ? `<span class="stack-badge">${a.versions} versions</span>` : ""}</a>
-    <a class="t" href="${albumHref(a.id)}" tabindex="-1">${esc(a.title)}</a>
-    ${artistLink(a.album_artist, "a")}
-    <div class="m">${fmtChip(a.best_format)}${a.source_media ? `<span>${esc(a.source_media.split(" → ").pop())}</span>` : ""}${a.year ? `<span>${a.year}</span>` : ""}</div>
+    <a href="${albumHref(a.id)}" aria-label="${esc(a.title)}, ${esc(a.album_artist)}" tabindex="-1">${cover(a)}</a>
+    <a class="t" href="${albumHref(a.id)}">${esc(a.title)}</a>
+    ${artistLink(a.album_artist, "a")}<span class="m">${esc(verName(v))}</span>
   </div>`;
 }
 
+/* A work: its versions stood one behind another. Tapping it fans them out. */
+function workCard(w) {
+  const vs = bestFirst(w.versions, S.libOk), many = vs.length > 1;
+  const names = [...new Set(vs.map(medium))];
+  const on = w.versions.some((v) => v.id === S.playingAlbum);
+  return `<div class="card ${on ? "on" : ""}" data-w="${esc(w.id)}">
+    <a class="stack ${many ? "" : "one"}" href="${albumHref(vs[0].id)}" ${many ? `role="button" aria-expanded="false"` : ""} aria-label="${esc(w.title)}, ${esc(w.artist)}${many ? `, ${vs.length} versions` : ""}" tabindex="-1">${vs.slice(0, 3).map((v) => cover(verArt(v))).join("")}</a>
+    <a class="t" href="${albumHref(vs[0].id)}" ${many ? `role="button" aria-expanded="false"` : ""}>${esc(w.title)}</a>
+    ${artistLink(w.artist, "a")}<span class="m">${esc(names.join(", "))}${many && names.length < vs.length ? ` <span class="faint">${vs.length} versions</span>` : ""}</span>
+  </div>`;
+}
+function fanRow(w) {
+  return `<div class="fan-row">${w.versions.map((v) => `<a class="fan-v ${v.id === S.playingAlbum ? "on" : ""}" href="${albumHref(v.id)}">${cover(verArt(v))}
+      <b>${esc(medium(v))}<i>${v.vyear ? ` ${v.vyear}` : ""}</i></b>
+      <span class="short">${esc(v.vyear || "")}</span><span class="wide">${esc(v.catalog || "")}</span>
+      ${medium(v) === quality(v.best_format) ? "" : `<span class="wide">${esc(v.best_format)}</span>`}
+      <span>${v.dr != null ? `DR ${v.dr}` : ""}</span></a>`).join("")}</div>`;
+}
+function fanHTML(w, shut = true) {
+  const first = bestFirst(w.versions, S.libOk)[0];
+  return `<section class="fan" data-fan="${esc(w.id)}" aria-label="${esc(w.title)}, ${w.versions.length} versions">
+    <div class="fan-head"><div><h2>${esc(w.title)}</h2>${artistLink(w.artist, "a lnk")}</div>
+      ${shut ? `<button class="link-btn fan-shut" data-shut="${esc(w.id)}">Stack</button>` : `<a class="link-btn fan-shut" style="display:flex;align-items:center" href="#/work/${encodeURIComponent(w.id)}">Side by side</a>`}
+      ${shut ? `<div class="fan-acts"><button class="btn primary" data-play-album="${esc(first.id)}">Play ${esc(medium(first))}</button><button class="btn ghost" data-compare="${esc(w.id)}">Compare by ear</button><a class="btn ghost" href="#/work/${encodeURIComponent(w.id)}">Side by side</a></div>` : ""}</div>
+    ${fanRow(w)}</section>`;
+}
+/* Swap a stack for its versions side by side, each sliding out from where it stood */
+function openFan(card, w) {
+  closeFan();
+  const from = [...card.querySelectorAll(".stack .cover")].map((c) => c.getBoundingClientRect());
+  const order = bestFirst(w.versions, S.libOk).map((v) => v.id);
+  card.insertAdjacentHTML("afterend", fanHTML(w));
+  const fan = card.nextElementSibling;
+  card.hidden = true; S.fan = w.id;
+  const lead = w.versions.find((v) => v.id === order[0]);
+  if (lead?.has_art && matchMedia("(min-width: 900px)").matches) tint(fan, lead.id, lead.art_v);
+  if (!matchMedia("(prefers-reduced-motion: reduce)").matches && fan.animate) {
+    fan.querySelectorAll(".fan-v").forEach((el, i) => {
+      const c = el.querySelector(".cover"), to = c.getBoundingClientRect(), f = from[Math.min(from.length - 1, order.indexOf(w.versions[i].id))];
+      if (!f || !to.width) return;
+      c.animate([{ transform: `translate(${f.left - to.left}px, ${f.top - to.top}px) scale(${f.width / to.width})`, transformOrigin: "0 0" }, { transform: "none", transformOrigin: "0 0" }], { duration: 240, easing: "cubic-bezier(.2,.7,.2,1)" });
+      el.querySelectorAll("b, span").forEach((t) => t.animate([{ opacity: 0 }, { opacity: 0, offset: .5 }, { opacity: 1 }], { duration: 260 }));
+    });
+  }
+  const r = fan.getBoundingClientRect();
+  if (r.top < 0 || r.bottom > innerHeight - 90) fan.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+function closeFan() {
+  const fan = view.querySelector(".grid .fan");
+  S.fan = null;
+  if (!fan) return null;
+  const card = fan.previousElementSibling;
+  card.hidden = false; fan.remove();
+  return card;
+}
+// one listener for every page that shows works
+view.addEventListener("click", (e) => {
+  const shut = e.target.closest("[data-shut]");
+  if (shut) { closeFan()?.querySelector(".t").focus(); return; }
+  const pa = e.target.closest("[data-play-album]");
+  if (pa) { play({ album_id: pa.dataset.playAlbum }); return; }
+  const cb = e.target.closest("[data-compare]");
+  if (cb) { compareWork(cb.dataset.compare); return; }
+  const a = e.target.closest(".card [role='button']");
+  if (!a || e.metaKey || e.ctrlKey || e.shiftKey) return;
+  const w = S.byWork?.get(a.closest(".card").dataset.w);
+  if (w) { e.preventDefault(); openFan(a.closest(".card"), w); if (e.detail === 0) view.querySelector(".fan-v")?.focus(); }
+});
+/* Compare the song that's playing, or the first one that several versions have */
+async function compareWork(id, refId) {
+  if (!(await needZone())) return;
+  let w;
+  try { w = await api(`/api/versions/${encodeURIComponent(id)}`); } catch (e) { return toast(e.message); }
+  const now = zone()?.now_playing?.id, several = w.matrix.filter((r) => Object.keys(r.cells).length > 1 && (!refId || r.cells[refId]));
+  const row = several.find((r) => Object.values(r.cells).some((c) => c.track_id === now)) || several[0];
+  if (!row) return toast("These versions have no song in common to compare");
+  startCompare(w, row, refId || w.reference);
+}
+
+/* ---------------- library: each work once ---------------- */
+const FACETS = {
+  decade: { name: "Decade", of: (v) => v.vyear ? Math.floor(v.vyear / 10) * 10 : null, show: (d) => `${d}s`, sort: (a, b) => b[0] - a[0] },
+  label: { name: "Label", of: (v) => v.label || null, show: (l) => l, sort: (a, b) => String(a[0]).localeCompare(String(b[0]), undefined, { sensitivity: "base" }) },
+  dr: { name: "Dynamic range", of: (v) => v.dr == null ? null : v.dr >= 14 ? 14 : v.dr >= 11 ? 11 : v.dr >= 8 ? 8 : 0, show: (d) => ({ 14: "DR 14 and up", 11: "DR 11 to 13", 8: "DR 8 to 10", 0: "DR 7 and below" }[d]), sort: (a, b) => b[0] - a[0] },
+  format: { name: "Format", of: (v) => { const c = fmtClass(v.best_format); return c === "dsd" ? "DSD" : c === "hires" ? "Hi-res" : c === "lossy" ? "Lossy" : "CD quality"; }, show: (f) => f, sort: (a, b) => b[1] - a[1] },
+};
+const SORTS = {
+  artist: null,                                            // as the server sends them
+  title: (a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base" }),
+  year: (a, b) => (b.year || 0) - (a.year || 0),
+  added: (a, b) => b.added - a.added,
+};
+function takeWorks(list) { if (S.works !== list) { S.works = list; S.byWork = new Map(list.map((w) => [w.id, w])); } return list; }
+
 async function renderLibrary(artist) {
-  setNav(artist ? "artists" : "lib");
-  if (!artist) {
+  setNav(artist ? "" : "lib");
+  const works = takeWorks(await load("/api/works", () => renderLibrary(artist)));
+  if (!works.length) {
     const mf = await api("/api/music-folders").catch(() => null);
     if (mf && mf.setup_needed) return renderSetup(mf);
+    if (!artist) { view.innerHTML = `<h1>Library</h1><div class="empty"><h2>No albums yet</h2><p>Tonearm is scanning your music folders. Albums appear as they're found.</p></div>`; return; }
   }
+  if (artist) return drawArtist(artist, works);
+  drawLibrary(works);
+}
+async function drawArtist(artist, works) {
+  S.libOk = null;
+  const mine = works.filter((w) => w.key === artist || w.artist === artist);
+  if (mine.length) {
+    view.innerHTML = `<h1>${esc(mine.find((w) => w.artist === artist)?.artist || mine[0].artist)}</h1><div class="grid" id="grid"></div>`;
+    renderProgressive($("#grid"), mine, workCard); reopenFan(); return;
+  }
+  // a spelling the library files under another name
+  const seq = S.nav;
+  const [who, albums] = await Promise.all([api(`/api/artist/${encodeURIComponent(artist)}`).catch(() => ({ name: artist })), api(`/api/albums?artist=${encodeURIComponent(artist)}`)]);
+  if (S.nav !== seq) return;
+  view.innerHTML = `<h1>${esc(who.name)}</h1><div class="grid" id="grid">${albums.map(albumCard).join("") || `<div class="empty"><p>No albums by this artist.</p></div>`}</div>`;
+}
+function drawLibrary(works) {
   const L = S.lib;
-  const qs = new URLSearchParams({ sort: L.sort, group: L.group });
-  if (L.fmt) qs.set("fmt", L.fmt);
-  if (artist) qs.set("artist", artist);
-  const artistName = artist ? (await api(`/api/artist/${encodeURIComponent(artist)}`).catch(() => ({ name: artist }))).name : null;
-  const showShelves = false;          // shelves live on the Home page
-  view.innerHTML = `<h1 style="margin:10px 0 4px">${artist ? esc(artistName) : "Library"}</h1>
-    ${showShelves ? `<div id="shelves"></div><h2 class="all-albums">All albums</h2>` : ""}
-    <div class="toolbar">
-      <div class="seg" role="group" aria-label="Filter">
-        ${[["", "All"], ["hires", "Hi-res"], ["dsd", "DSD"], ["multi", "Several versions"]].map(([v, l]) =>
-          `<button data-fmt="${v}" aria-pressed="${L.fmt === v}">${l}</button>`).join("")}
-      </div>
-      <label class="sr" for="sort">Sort</label>
-      <select id="sort" style="width:auto">${[["artist", "Artist"], ["title", "Title"], ["year", "Year"], ["added", "Recently added"]].map(([v, l]) =>
-        `<option value="${v}" ${L.sort === v ? "selected" : ""}>${l}</option>`).join("")}</select>
-      <label class="check"><input type="checkbox" id="group" ${L.group ? "checked" : ""}> One per work</label>
+  const media = new Map(), counts = {};
+  for (const w of works) for (const m of new Set(w.versions.map((v) => v.medium || ""))) media.set(m, (media.get(m) || 0) + 1);
+  const known = ["Vinyl", "SACD", "Reel-to-reel", "CD", "Cassette", "Shellac", "DVD-Audio", "Blu-ray", "DAT", "MiniDisc", "Digital"].filter((m) => media.has(m));
+  if (L.f && L.f.k === "medium" ? !media.has(L.f.v) : L.f && !FACETS[L.f.k]) L.f = null;
+  const facet = L.open && FACETS[L.open];
+  if (facet) {
+    counts.list = new Map();
+    for (const w of works) for (const x of new Set(w.versions.map(facet.of))) if (x != null) counts.list.set(x, (counts.list.get(x) || 0) + 1);
+  }
+  const ok = !L.f ? null : L.f.k === "medium" ? (v) => (v.medium || "") === L.f.v : (v) => FACETS[L.f.k].of(v) === L.f.v;
+  S.libOk = ok;
+  let list = ok ? works.filter((w) => w.versions.some(ok)) : works;
+  if (SORTS[L.sort]) list = [...list].sort(SORTS[L.sort]);
+  const isM = (m) => L.f?.k === "medium" && L.f.v === m;
+  view.innerHTML = `<h1>Library</h1>
+    <div class="words" role="group" aria-label="Show">
+      <button data-f="" aria-pressed="${!L.f}">All</button>
+      ${known.map((m) => `<button data-f="${esc(m)}" aria-pressed="${isM(m)}">${esc(FILTER[m] || m)}</button>`).join("")}
+      ${Object.entries(FACETS).map(([k, x]) => `<button data-facet="${k}" aria-expanded="${L.open === k}">${L.f?.k === k ? esc(x.show(L.f.v)) : x.name}</button>`).join("")}
+      ${known.length && media.has("") ? `<button data-f="-" aria-pressed="${isM("")}">Source not noted</button>` : ""}
+      <span class="sep"></span><a href="#/artists">Artists</a>
+      <label class="sr" for="sort">Order</label><select id="sort">${[["artist", "By artist"], ["title", "By title"], ["year", "Newest first"], ["added", "Recently added"]].map(([v, l]) => `<option value="${v}" ${L.sort === v ? "selected" : ""}>${l}</option>`).join("")}</select>
     </div>
-    <div class="grid" id="grid"><p class="muted">Loading…</p></div>`;
-  view.querySelectorAll("[data-fmt]").forEach((b) => b.onclick = () => { L.fmt = b.dataset.fmt; store.set("lib", L); renderLibrary(artist); });
-  $("#sort").onchange = (e) => { L.sort = e.target.value; store.set("lib", L); renderLibrary(artist); };
-  $("#group").onchange = (e) => { L.group = e.target.checked; store.set("lib", L); renderLibrary(artist); };
-  if (showShelves) renderShelves($("#shelves"));
-  const albums = await api("/api/albums?" + qs);
-  if (albums.length) return renderProgressive($("#grid"), albums, albumCard);
-  $("#grid").innerHTML = albums.length ? ""
-    : `<div class="empty"><h2>No albums yet</h2><p>${S.stats?.tracks === 0 || !S.stats ? "Tonearm is scanning your music folders. Albums appear as they're found." : "Nothing matches this filter."}</p></div>`;
+    ${facet ? `<div class="words sub" role="group" aria-label="${facet.name}">${[...counts.list].sort(facet.sort).map(([x, n]) => `<button data-x="${esc(JSON.stringify(x))}" aria-pressed="${L.f?.k === L.open && L.f.v === x}">${esc(facet.show(x))}<small>${n.toLocaleString()}</small></button>`).join("") || `<span class="faint" style="padding:10px 0">Nothing to choose from yet.</span>`}</div>` : ""}
+    <div class="grid" id="grid"></div>`;
+  const redo = () => { store.set("lib", { f: L.f, sort: L.sort }); S.fan = null; const x = view.querySelector(".words")?.scrollLeft; S.shown = 0; drawLibrary(works); const w = view.querySelector(".words"); if (w) w.scrollLeft = x; };
+  view.querySelectorAll("[data-f]").forEach((b) => b.onclick = () => { L.f = b.dataset.f ? { k: "medium", v: b.dataset.f === "-" ? "" : b.dataset.f } : null; L.open = null; redo(); });
+  view.querySelectorAll("[data-facet]").forEach((b) => b.onclick = () => { L.open = L.open === b.dataset.facet ? null : b.dataset.facet; if (!L.open && L.f?.k === b.dataset.facet) L.f = null; redo(); });
+  view.querySelectorAll("[data-x]").forEach((b) => b.onclick = () => { const v = JSON.parse(b.dataset.x); L.f = L.f?.k === L.open && L.f.v === v ? null : { k: L.open, v }; redo(); });
+  $("#sort").onchange = (e) => { L.sort = e.target.value; redo(); };
+  if (list.length) renderProgressive($("#grid"), list, workCard);
+  else $("#grid").innerHTML = `<div class="empty"><h2>Nothing here</h2><p>No version in your library matches this.</p></div>`;
+  reopenFan();
+}
+function reopenFan() {
+  const card = S.fan && view.querySelector(`.card[data-w="${CSS.escape(S.fan)}"]`), w = S.byWork?.get(S.fan);
+  if (!card || !w || w.versions.length < 2) return;
+  card.insertAdjacentHTML("afterend", fanHTML(w)); card.hidden = true;
+  const lead = bestFirst(w.versions, S.libOk)[0];
+  if (lead?.has_art && matchMedia("(min-width: 900px)").matches) tint(card.nextElementSibling, lead.id, lead.art_v);
 }
 
-/* Recently played and recently added, as rows that scroll sideways */
-async function renderShelves(el) {
-  const h = await api("/api/home").catch(() => null);
-  if (!h || !el.isConnected) return;
-  const shelf = (title, list, more) => list.length ? `<section class="shelf" aria-label="${esc(title)}">
-      <div class="shelf-head"><h2>${esc(title)}</h2>${more || ""}</div>
-      <div class="shelf-row">${list.map(albumCard).join("")}</div></section>` : "";
-  el.innerHTML = shelf("Recently played", h.played) +
-    shelf("Recently added", h.added, `<button class="link-btn" id="see-added">See all</button>`);
-  const see = el.querySelector("#see-added");
-  if (see) see.onclick = () => { S.lib.sort = "added"; S.lib.fmt = ""; store.set("lib", S.lib); location.hash = "#/library"; };
-  if (!h.played.length && !h.added.length) el.nextElementSibling?.remove();   // no "All albums" heading on an empty library
-}
-
-/* Large libraries: render cards in pages as the user scrolls, so 10,000 albums
-   don't build 10,000 DOM nodes up front. */
-function renderProgressive(container, items, fn, page = 150) {
+/* Large libraries: cards are added as you scroll, so 10,000 works don't build
+   10,000 pieces of page up front. S.shown remembers how far a page had got, so
+   going back lands where you were. */
+function renderProgressive(container, items, fn, page = 120) {
   let n = 0;
   container.innerHTML = "";
   const sentinel = document.createElement("div");
   sentinel.style.gridColumn = "1 / -1";
-  const more = () => {
-    container.insertAdjacentHTML("beforeend", items.slice(n, n + page).map(fn).join(""));
-    n += page;
+  const more = (count) => {
+    container.insertAdjacentHTML("beforeend", items.slice(n, n + count).map(fn).join(""));
+    n += count; S.shown = n;
     container.appendChild(sentinel);
     if (n >= items.length) { io.disconnect(); sentinel.remove(); }
   };
-  const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && more(), { rootMargin: "1200px" });
-  more();
+  const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && more(page), { rootMargin: "1600px" });
+  more(Math.max(page, S.shown || 0));
   if (n < items.length) io.observe(sentinel);
 }
 
 async function renderArtists() {
-  setNav("artists");
-  const list = await api("/api/artists");
-  view.innerHTML = `<h1 style="margin:10px 0 16px">Artists</h1><ul class="list">${list.map((a) => `
-    <li><a class="grow" href="#/artist/${encodeURIComponent(a.key)}" style="display:flex;gap:12px;align-items:center">
+  setNav("");
+  const list = await load("/api/artists", renderArtists);
+  view.innerHTML = `<h1>Artists</h1><ul class="list" id="arts"></ul>`;
+  renderProgressive($("#arts"), list, (a) => `
+    <li><a class="grow" href="#/artist/${encodeURIComponent(a.key)}" style="display:flex;gap:14px;align-items:center">
       ${a.art ? `<img class="thumb" src="${art(a.art)}" alt="" loading="lazy">` : `<span class="thumb"></span>`}
-      <span class="grow"><div>${esc(a.name)}</div><div class="faint" style="font-size:14px">${a.works} ${a.works === 1 ? "work" : "works"}${a.albums > a.works ? `, ${a.albums} versions` : ""}</div></span></a></li>`).join("")}</ul>`;
+      <span class="grow"><div>${esc(a.name)}</div><div class="muted" style="font-size:14px">${a.works} ${a.works === 1 ? "work" : "works"}${a.albums > a.works ? `, ${a.albums} versions` : ""}</div></span></a></li>`);
 }
 
 function verifyHTML(id) {
@@ -1051,85 +1298,132 @@ function verifyHTML(id) {
   return `<span class="verify ${cls}" data-verify="${id}" title="${esc(r.detail || r.actual || "")}">${label}</span>`;
 }
 
+/* What the back of the sleeve says, for one version */
+function sleeveFacts(a) {
+  const c = a.curation, p = c.pressing || {}, t = c.transfer || {}, m = c.mastering || {};
+  const steps = (c.lineage || []).filter((x) => x?.medium), f = [];
+  const add = (k, v, wide) => { if (v) f.push([k, v, wide]); };
+  add("Catalogue no.", p.catalog || a.catalog);
+  add("Matrix", p.matrix);
+  add("Format", a.best_format);
+  add("Edition", a.edition);
+  if (steps.length > 1) add("Lineage", steps.map((x) => x.equipment ? `${x.medium} (${x.equipment})` : x.medium).join(" to "), true);
+  add("Transfer", [t.playback, t.adc, t.by && `by ${t.by}`, t.untouched ? "flat" : t.processing].filter(Boolean).join(", "), true);
+  add("Mastering", [m.engineer, m.year, m.notes].filter(Boolean).join(", "), true);
+  add("Dynamic range", a.dr != null ? `DR ${a.dr}` : "");
+  if (a.siblings?.length > 1) add("Speed", speedFact(a));
+  return f;
+}
+/* How this version's speed compares, once the versions have been lined up */
+function speedFact(a) {
+  const w = pages.mem.get(`/api/versions/${encodeURIComponent(a.work_id)}`)?.data;
+  const v = w?.versions.find((x) => x.id === a.id);
+  if (!v) return "";
+  if (v.id === w.reference) return "Reference";
+  const pct = v.compare?.speed_pct;
+  if (pct == null) return "";
+  const ref = w.versions.find((x) => x.id === w.reference);
+  return Math.abs(pct) < .05 ? `Same as the ${medium({ medium: ref.curation?.source_media, best_format: ref.best_format })}` : `${Math.abs(pct).toFixed(1)}% ${pct > 0 ? "fast" : "slow"}`;
+}
+const sleeveHTML = (a) => sleeveFacts(a).map(([k, v, wide]) => `<div class="${wide ? "w2" : ""}"><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join("");
+
 async function renderAlbum(id) {
-  setNav("lib");
-  const a = await api(`/api/album/${encodeURIComponent(id)}`);
-  const c = a.curation;
+  setNav("lib", true);
+  const a = await load(`/api/album/${encodeURIComponent(id)}`, () => renderAlbum(id));
+  const c = a.curation, sibs = a.siblings || [];
+  tint(document.body, a.has_art ? a.id : null, a.art_v);
+  const me = { medium: c.source_media, best_format: a.best_format };
   const discs = new Set(a.tracks.map((t) => t.disc_no)).size > 1;
+  const mixed = new Set(a.tracks.map((x) => x.format)).size > 1;
   let lastDisc = null;
   const rows = a.tracks.map((t, i) => {
     let head = "";
     if (discs && t.disc_no !== lastDisc) { lastDisc = t.disc_no; head = `<tr class="disc"><td colspan="5">Disc ${t.disc_no}</td></tr>`; }
-    const mixed = new Set(a.tracks.map((x) => x.format)).size > 1;
     return head + `<tr data-track="${t.id}" data-i="${i}">
       <td class="n">${t.track_no ?? ""}</td>
       <td class="ti">${esc(t.title)}${t.artist !== a.album_artist ? `<small>${esc(t.artist)}</small>` : ""}</td>
-      <td class="r hide-s">${mixed ? fmtChip(t.format) : ""} ${t.dr != null ? `DR${t.dr}` : ""}</td>
+      <td class="r hide-s">${mixed ? fmtChip(t.format) : ""} ${t.dr != null ? `DR ${t.dr}` : ""}</td>
       <td class="r">${verifyHTML(t.id)}</td>
       <td class="r">${time(t.duration)}</td></tr>`;
   }).join("");
   const folders = (a.folders || "").split("\n").filter(Boolean);
-  const provBits = [c.source_media, c.mastering?.engineer && `mastered by ${c.mastering.engineer}`,
-    c.pressing?.catalog, c.transfer?.by && `transfer by ${c.transfer.by}`].filter(Boolean);
-  view.innerHTML = `
-    <div class="album-head" style="${a.has_art ? `--hero:url('${art(a.id, "s", a.art_v || "")}')` : ""}">
-      <div class="cover-wrap">${cover(a, "l")}</div>
-      <div class="album-info">
-        <h1>${esc(a.title)}</h1>
-        <div class="album-artist"><a href="#/artist/${encodeURIComponent(a.artist_key || a.album_artist)}">${esc(a.album_artist)}</a></div>
-        <div class="facts">
-          ${fmtChip(a.best_format)}
-          ${a.year ? `<span>${a.year}${a.original_year && a.original_year !== a.year ? ` <span class="faint">(orig. ${a.original_year})</span>` : ""}</span>` : ""}
-          ${a.label ? `<span>${esc(a.label)}${a.catalog ? ` <span class="faint">${esc(a.catalog)}</span>` : ""}</span>` : a.catalog ? `<span>${esc(a.catalog)}</span>` : ""}
-          ${a.dr != null ? `<span>DR${a.dr}</span>` : ""}
-          <span>${pl(a.track_count, "track")}, ${time(a.duration)}</span>
-        </div>
-        ${lineageHTML(c.lineage)}
-        <div class="actions">
-          <button class="btn primary" id="a-play"><svg class="icon"><use href="#i-play"/></svg>Play</button>
-          <button class="btn" id="a-next">Play next</button>
-          <button class="btn" id="a-add">Add to queue</button>
-          ${a.versions > 1 ? `<a class="btn" href="#/work/${encodeURIComponent(a.work_id)}"><svg class="icon"><use href="#i-vers"/></svg>${a.versions} versions</a>` : ""}
-          <details class="menu">
-            <summary class="btn ghost" aria-label="More actions"><svg class="icon"><use href="#i-more"/></svg></summary>
-            <div class="menu-pop" role="menu">
-              <button role="menuitem" id="a-lookup">Find release…</button>
-              <button role="menuitem" id="a-art">Change cover…</button>
-              <button role="menuitem" id="a-verify">Verify integrity</button>
-            </div>
-          </details>
-        </div>
+  const p = c.pressing || {}, year = p.year || a.year;
+  const beside = [year && a.original_year && +a.original_year !== +year ? `${year}, first out ${a.original_year}` : year, p.label || a.label, p.country || a.country, `${pl(a.track_count, "track")}, ${time(a.duration)}`].filter(Boolean);
+  const noted = p.matrix || c.transfer?.playback || c.mastering?.engineer;
+  const fav = sibs.find((v) => v.preferred);
+  const keep = view.querySelector(".vtabs")?.scrollLeft;
+  view.innerHTML = `<div class="alb">
+    <div class="alb-side"><div class="alb-cover">${cover(a, "l")}</div><p>${beside.map(esc).join("<br>")}</p></div>
+    <div class="alb-main">
+      <h1>${esc(sibs.length > 1 ? a.work_title || a.title : a.title)}</h1>
+      <div class="album-artist"><a class="lnk" href="${artistHref(a.artist_key || a.album_artist)}">${esc(a.album_artist)}</a></div>
+      ${sibs.length > 1 ? `<nav class="vtabs" aria-label="Versions">${sibs.map((v) => `<a href="${albumHref(v.id)}" data-ver="${esc(v.id)}" ${v.id === a.id ? `aria-current="true"` : ""}><b>${esc(medium(v))}</b>${esc(v.vyear || quality(v.best_format))}</a>`).join("")}</nav>` : ""}
+      <div class="sleeve"><dl id="sleeve">${sleeveHTML(a)}</dl><button class="link-btn" id="a-edit">${noted ? "Edit details" : "Add matrix, transfer and mastering"}</button></div>
+      <div class="alb-acts">
+        <button class="btn primary ${sibs.length > 1 ? "" : "solo"}" id="a-play">Play${c.source_media ? ` ${esc(medium(me))}` : ""}</button>
+        ${sibs.length > 1 ? `<button class="btn ghost" id="a-cmp">Compare by ear</button>` : ""}
+        <details class="menu"><summary class="ib" aria-label="More"><svg class="icon"><use href="#i-more"/></svg></summary>
+          <div class="menu-pop" role="menu" style="left:auto;right:0">
+            <button role="menuitem" id="a-next">Play next</button>
+            <button role="menuitem" id="a-add">Add to queue</button>
+            ${sibs.length > 1 ? `<button role="menuitem" id="a-work">Versions side by side</button>` : ""}
+            <button role="menuitem" id="a-lookup">Find release…</button>
+            <button role="menuitem" id="a-art">Change cover…</button>
+            <button role="menuitem" id="a-verify">Verify integrity</button>
+          </div></details>
       </div>
-    </div>
-    <table class="tracks" aria-label="Tracks"><tbody>${rows}</tbody></table>
+      <table class="tracks" aria-label="Tracks"><tbody>${rows}</tbody></table>
+      ${fav ? `<p class="muted small" style="margin-top:14px">You prefer the ${esc(verName(fav))}${fav.id === a.id ? "" : ` over this one`}.</p>` : ""}
+      <details class="drawer" id="prov-drawer" style="margin-top:22px">
+        <summary><span class="d-title">Provenance</span><span class="d-sum">Source, mastering, pressing and transfer</span></summary>
+        <form class="prov" id="prov">${provForm(c)}</form>
+      </details>
+      <details class="drawer">
+        <summary><span class="d-title">Files</span><span class="d-sum">${pl(folders.length, "folder")}${a.sidecars ? `, ${pl(a.sidecars, "extra file")}` : ""}</span></summary>
+        <ul class="list">${folders.map((f) => `<li><span class="grow" style="overflow-wrap:anywhere">${esc(f)}</span></li>`).join("")}</ul>
+        ${folders.length > 1 ? `<p class="muted small">This release is spread across ${folders.length} folders and has been assembled from its tags.</p>` : ""}
+        ${a.sidecars ? `<div id="sidecars" class="muted">Loading…</div>` : ""}
+      </details>
+    </div></div>`;
+  S.editing = false;
+  if (keep && view.querySelector(".vtabs")) view.querySelector(".vtabs").scrollLeft = keep;
+  view.querySelector('.vtabs [aria-current]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
 
-    <details class="drawer" id="prov-drawer">
-      <summary><span class="d-title">Provenance</span><span class="d-sum">${esc(provBits.join(" · ") || "Add source, mastering, pressing and transfer details")}</span></summary>
-      <form class="prov" id="prov">${provForm(c)}</form>
-    </details>
-    <details class="drawer">
-      <summary><span class="d-title">Files and location</span><span class="d-sum">${pl(folders.length, "folder")}${a.sidecars ? `, ${pl(a.sidecars, "extra file")}` : ""}</span></summary>
-      <ul class="list">${folders.map((f) => `<li><span class="grow" style="overflow-wrap:anywhere">${esc(f)}</span></li>`).join("")}</ul>
-      ${folders.length > 1 ? `<p class="faint small">This release is spread across ${folders.length} folders and has been assembled from its tags.</p>` : ""}
-      ${a.sidecars ? `<div id="sidecars" class="muted">Loading…</div>` : ""}
-    </details>`;
-
+  // another version takes this page's place, so Back leaves the album
+  view.querySelectorAll("[data-ver]").forEach((el) => el.onclick = (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+    e.preventDefault();
+    if (el.dataset.ver === id) return;
+    history.replaceState(history.state, "", albumHref(el.dataset.ver));
+    S.nav++; renderAlbum(el.dataset.ver).catch(shrug);
+  });
   const menu = view.querySelector("details.menu");
   menu.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => menu.open = false));
   view.querySelectorAll("tr[data-track]").forEach((tr) => tr.onclick = () => play({ album_id: a.id, index: +tr.dataset.i }));
   $("#a-play").onclick = () => play({ album_id: a.id });
+  $("#a-cmp") && ($("#a-cmp").onclick = () => compareWork(a.work_id, a.id));
+  $("#a-work") && ($("#a-work").onclick = () => { location.hash = `#/work/${encodeURIComponent(a.work_id)}`; });
   $("#a-next").onclick = async () => { await queueOp({ op: "next", album_id: a.id }); toast("Playing next"); };
   $("#a-add").onclick = async () => { await queueOp({ op: "add", album_id: a.id }); toast("Added to queue"); };
   $("#a-verify").onclick = async () => {
     await api(`/api/album/${encodeURIComponent(a.id)}/verify`, { method: "POST" });
     toast("Checking every track against its stored checksum");
   };
+  $("#a-edit").onclick = () => { const d = $("#prov-drawer"); d.open = true; d.scrollIntoView({ behavior: "smooth", block: "start" }); };
   bindProv(a.id, c);
   $("#a-art").onclick = () => openArtPicker(a.id);
   $("#a-lookup").onclick = () => openLookup(a.id);
   markPlaying();
+  const seq = S.nav;
+  if (sibs.length > 1) {
+    // the other versions are ready before you tap them, and their speeds arrive when measured
+    sibs.forEach((v) => { const at = `/api/album/${encodeURIComponent(v.id)}`; if (!pages.mem.has(at)) pages.ask(at).catch(() => {}); if (v.has_art) { new Image().src = art(v.id, "l", v.art_v); coverColour(v.id, v.art_v); } });
+    const at = `/api/versions/${encodeURIComponent(a.work_id)}`;
+    if (!speedFact(a)) pages.ask(at).then(() => { if (S.nav === seq && $("#sleeve")) $("#sleeve").innerHTML = sleeveHTML(a); }).catch(() => {});
+  }
   if (a.sidecars) {
     const files = await api(`/api/album/${encodeURIComponent(a.id)}/sidecars`);
+    if (S.nav !== seq || !$("#sidecars")) return;
     $("#sidecars").innerHTML = files.map((f) => `<details class="sidecar"><summary><b>${esc(f.name)}</b><span class="faint">${esc(f.kind)}</span></summary>
       <pre>${esc(f.text || "(binary file)")}</pre></details>`).join("") || "None";
     $("#sidecars").classList.remove("muted");
@@ -1201,11 +1495,11 @@ function bindProv(albumId) {
     data.lineage = [...chain.children].map((r) => ({ medium: r.querySelector("select").value || null, equipment: r.querySelector("input").value.trim() || null, notes: null }))
       .filter((s) => s.medium || s.equipment);
     try {
-      const rec = await api(`/api/album/${encodeURIComponent(albumId)}/curation`, { method: "PUT", body: data });
+      await api(`/api/album/${encodeURIComponent(albumId)}/curation`, { method: "PUT", body: data });
       $("#saved").textContent = "Saved";
-      const lin = view.querySelector(".album-head .lineage");
-      const html = lineageHTML(rec.lineage);
-      if (lin) lin.outerHTML = html || ""; else view.querySelector(".album-head .actions").insertAdjacentHTML("beforebegin", html);
+      S.editing = false;
+      const now = await load(`/api/album/${encodeURIComponent(albumId)}`);
+      if ($("#sleeve")) $("#sleeve").innerHTML = sleeveHTML(now);
       setTimeout(() => $("#saved") && ($("#saved").textContent = ""), 2500);
     } catch (err) { $("#saved").textContent = `Not saved: ${err.message}`; }
   };
@@ -1213,28 +1507,18 @@ function bindProv(albumId) {
 
 async function renderVersionsIndex() {
   setNav("versions");
-  const albums = await api("/api/albums?fmt=multi&sort=artist");
-  const works = new Map();
-  for (const a of albums) { if (!works.has(a.work_id)) works.set(a.work_id, []); works.get(a.work_id).push(a); }
-  view.innerHTML = `<h1 style="margin:10px 0 4px">Versions</h1>
-    <p class="muted" style="margin-bottom:18px">Works you have in more than one version: different masterings, media, transfers or formats.</p>
-    ${works.size ? `<ul class="list">${[...works.entries()].map(([wid, vs]) => {
-      const pref = vs.find((v) => v.preferred) || vs[0];
-      return `<li><a class="grow" href="#/work/${encodeURIComponent(wid)}" style="display:flex;gap:12px;align-items:center">
-        ${pref.has_art ? `<img class="thumb" src="${art(pref.id)}" alt="" loading="lazy">` : `<span class="thumb"></span>`}
-        <span class="grow"><div><b>${esc(pref.title.replace(/\s*[\(\[].*$/, "") || pref.title)}</b> <span class="muted">${esc(pref.album_artist)}</span></div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">${vs.map((v) => `${fmtChip(v.best_format)}${v.source_media ? `<span class="faint" style="font-size:13px">${esc(v.source_media.split(" → ").pop())}</span>` : ""}`).join("")}</div></span>
-        <span class="faint">${vs.length}</span></a></li>`;
-    }).join("")}</ul>`
+  const works = takeWorks(await load("/api/works", renderVersionsIndex)).filter((w) => w.versions.length > 1);
+  S.libOk = null;
+  view.innerHTML = `<h1>Versions</h1>
+    ${works.length ? `<p class="muted">${pl(works.length, "work")} you have in more than one mastering, medium, transfer or format.</p><div class="vlist" id="vlist"></div>`
     : `<div class="empty"><h2>One version of everything, so far</h2><p>When you add another copy of a record you already have, like a vinyl rip of a CD you own or a new remaster, it appears here for side-by-side comparison.</p></div>`}`;
+  if (works.length) renderProgressive($("#vlist"), works, (w) => fanHTML(w, false), 30);
 }
 
-/* What tells this version apart: edition text, else source + year/catalog. */
+/* What tells this version apart: edition text, else medium and year. */
 function versionName(v) {
   if (v.edition) return v.edition;
-  const src = v.curation?.source_media;
-  const bits = [src, v.catalog || v.year].filter(Boolean);
-  return bits.length ? bits.join(" ") : v.best_format;
+  return verName({ medium: v.curation?.source_media, vyear: v.curation?.pressing?.year || v.year, best_format: v.best_format });
 }
 
 /* Speed/pitch of a version relative to the reference, from aligning the music. */
@@ -1258,7 +1542,7 @@ S.workRef = S.workRef || {};
 async function renderWork(workId) {
   setNav("versions");
   const chosenRef = S.workRef[workId];
-  const w = await api(`/api/versions/${encodeURIComponent(workId)}${chosenRef ? `?reference=${encodeURIComponent(chosenRef)}` : ""}`);
+  const w = await load(`/api/versions/${encodeURIComponent(workId)}${chosenRef ? `?reference=${encodeURIComponent(chosenRef)}` : ""}`, () => renderWork(workId));
   const ref = w.versions.find((v) => v.id === w.reference) || w.versions[0];
   // one column per version, one row per fact: read across to see what differs
   const fact = {};
@@ -1274,7 +1558,7 @@ async function renderWork(workId) {
       Mastering: esc([c.mastering?.engineer, c.mastering?.year, c.mastering?.notes].filter(Boolean).join(", ")),
       Transfer: esc([c.transfer?.playback, c.transfer?.adc].filter(Boolean).join(", ")),
       Processing: c.transfer?.untouched ? "None (flat)" : esc(c.transfer?.processing || ""),
-      "Dynamic range": v.dr != null ? `DR${v.dr}` : "",
+      "Dynamic range": v.dr != null ? `DR ${v.dr}` : "",
       Speed: speed ? `<span class="${v.id !== ref.id && Math.abs(cmpS.speed_pct || 0) >= 0.3 ? "warn" : ""}">${esc(speed)}</span>` : "",
       Tuning: cmpS.a4_hz ? `A ≈ ${cmpS.a4_hz.toFixed(1)} Hz` : "", "Lead-in": cmpS.lead_in != null ? `${cmpS.lead_in.toFixed(1)} s` : "",
       Tracks: `${v.track_count}, ${time(v.duration)}`,
@@ -1311,11 +1595,11 @@ async function renderWork(workId) {
       }
       const lead = c.lead_in != null ? `<span class="d">lead-in ${c.lead_in.toFixed(1)} s</span>` : "";
       return `<td class="cell ${v.id === ref.id ? "ref" : ""} ${c.track_id === nowId ? "now" : ""}" data-track="${c.track_id}" tabindex="0">
-        ${time(c.duration)}${c.dr != null ? ` <span class="faint">DR${c.dr}</span>` : ""}${detail}${lead}</td>`;
+        ${time(c.duration)}${c.dr != null ? ` <span class="faint">DR ${c.dr}</span>` : ""}${detail}${lead}</td>`;
     }).join("")}</tr>`;
   }).join("");
 
-  view.innerHTML = `<h1 style="margin:10px 0 2px">${esc(w.title)}</h1>
+  view.innerHTML = `<h1>${esc(w.title)}</h1>
     <div style="font-size:20px" class="muted">${artistLink(w.album_artist)}, ${w.versions.length} versions</div>
     <div class="matrix-wrap" style="margin-top:20px"><table class="matrix vtable"><thead><tr><th class="song"></th>${head}</tr></thead>
       <tbody>${facts}</tbody>
@@ -1446,8 +1730,8 @@ document.addEventListener("keydown", (e) => {          // A-F and X switch while
 async function renderSearch(q) {
   setNav("");
   if (!q) return renderLibrary();
-  const r = await api(`/api/search?q=${encodeURIComponent(q)}`);
-  view.innerHTML = `<h1 style="margin:10px 0 12px">Results for “${esc(q)}”</h1>
+  const r = await load(`/api/search?q=${encodeURIComponent(q)}`, () => renderSearch(q));
+  view.innerHTML = `<h1>Results for “${esc(q)}”</h1>
     ${r.artists.length ? `<h2>Artists</h2><ul class="list">${r.artists.map((a) => `<li><a class="grow" href="#/artist/${encodeURIComponent(a.key)}">${esc(a.name)}</a></li>`).join("")}</ul>` : ""}
     ${r.albums.length ? `<h2>Albums</h2><div class="grid">${r.albums.map((a) => albumCard(a).replace(/<\/div>\s*$/, a.match ? `<div class="why">${esc(a.match)}</div></div>` : "</div>")).join("")}</div>` : ""}
     ${r.tracks.length ? `<h2>Tracks</h2><table class="tracks"><tbody>${r.tracks.map((t) => `<tr data-track="${t.id}" data-album="${esc(t.album_id)}">
@@ -1458,10 +1742,11 @@ async function renderSearch(q) {
 
 async function renderQueue() {
   setNav("queue");
-  const z = zone();
+  const seq = S.nav, z = zone();
   if (!z) { view.innerHTML = `<div class="empty"><h2>No zone selected</h2><p>Choose a zone to see what's queued on it.</p><button class="btn" id="pick">Choose zone</button></div>`; $("#pick").onclick = () => openZones(); return; }
   if (S.dragging) return;
   const q = await api(`/api/zones/${encodeURIComponent(z.id)}/queue`);
+  if (S.nav !== seq) return;
   const item = (t, i) => `<li class="${i === q.index ? "current" : i < q.index ? "past" : ""}" data-qi="${i}">
         ${i > q.index ? `<button class="grip" aria-label="Move ${esc(t.title)}. Use the arrow keys"><svg class="icon"><use href="#i-grip"/></svg></button>` : ""}
         ${t.album_id ? `<a href="${albumHref(t.album_id)}" tabindex="-1"><img class="thumb" src="${art(t.album_id)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"></a>` : ""}
@@ -1521,26 +1806,52 @@ function bindQueueDrag(list) {
   });
 }
 
+/* The version of the album that's playing, for the player bar and Now Playing */
+async function playingVersion(t) {
+  if (!t?.album_id) return null;
+  const path = `/api/album/${encodeURIComponent(t.album_id)}`;
+  const hit = pages.mem.get(path) || await pages.ask(path).catch(() => null);
+  return hit?.data || null;
+}
+const albumVer = (a) => a ? verName({ medium: a.curation.source_media, vyear: a.curation.pressing?.year || a.year, best_format: a.best_format }) : "";
+
+let nowSig = "";
 async function renderNow() {
-  setNav("now");
+  setNav("now", true);
   const z = zone(), t = z?.now_playing;
   if (!t) {
-    view.innerHTML = `<div class="empty"><h2>Nothing playing</h2><p>${z ? `${esc(z.name)} is idle.` : "Choose a zone, then pick something from your library."}</p></div>`;
+    nowSig = ""; tint(document.body, null);
+    view.innerHTML = `<div class="np-top"><button class="ib" id="np-close" aria-label="Close"><svg class="icon"><use href="#i-down"/></svg></button></div><div class="empty"><h2>Nothing playing</h2><p>${z ? `${esc(z.name)} is idle.` : "Choose a zone, then pick something from your library."}</p><p><a class="btn" href="#/library">Open the library</a></p></div>`;
+    $("#np-close").onclick = closeNow;
     return;
   }
   const sp = z.signal_path || {};
-  const album = await api(`/api/album/${encodeURIComponent(t.album_id)}`).catch(() => null);
-  const errBox = z.error ? `<p class="lk-err np-err">${esc(z.error)}</p>` : "";
-  const qcol = { "bit-perfect": "var(--amber)", lossless: "var(--paper)", converted: "var(--rose)", upsampled: "var(--amber)" }[sp.quality] || "var(--faint)";
+  const seq = S.nav;
+  const album = await playingVersion(t);
+  if (S.nav !== seq || zone()?.now_playing?.id !== t.id) return;
+  const sig = JSON.stringify([z.id, z.name, t.id, t.album_id, z.error, sp, !!z.compare, !!z.repeat, album?.art_v, album?.siblings?.length]);
+  if (sig === nowSig && view.querySelector(".np")) { npLive(z); return; }      // only the volume, state or position moved
+  nowSig = sig;
+  tint(document.body, album?.has_art ? album.id : null, album?.art_v);
+  const sibs = album?.siblings || [], many = sibs.length > 1;
+  const behind = sibs.filter((v) => v.id !== t.album_id && v.has_art).slice(0, 2);
+  const qcls = sp.quality === "bit-perfect" ? "q-bp" : sp.quality === "converted" ? "q-conv" : "";
+  const qcol = { "bit-perfect": "var(--amber)", converted: "var(--rose)" }[sp.quality] || "var(--text)";
   const playing = z.state === "playing" || z.state === "buffering";
-  view.innerHTML = `<div class="np">
-    <div class="np-art">${album ? cover(album, "l") : ""}</div>
+  view.innerHTML = `<div class="np-top">
+      <button class="ib" id="np-close" aria-label="Close"><svg class="icon"><use href="#i-down"/></svg></button>
+      <button class="np-zone" data-zp-open aria-haspopup="dialog"></button>
+      <details class="menu"><summary class="ib" aria-label="More"><svg class="icon"><use href="#i-more"/></svg></summary><div class="menu-pop" role="menu">
+        <a role="menuitem" href="${albumHref(t.album_id)}">Open album</a><a role="menuitem" href="${artistHref(t.album_artist || t.artist)}">Open artist</a>
+        ${many ? `<a role="menuitem" href="#/work/${encodeURIComponent(album.work_id)}">Versions side by side</a>` : ""}<a role="menuitem" href="#/queue">Queue</a></div></details>
+    </div>
+    <div class="np">
+    <div class="np-covers ${behind.length ? "" : "one"}">${album ? cover(album, "l") + behind.map((v) => cover(verArt(v))).join("") : ""}</div>
     <div class="np-main">
-      <h1 class="np-title">${esc(t.title)}</h1>
-      <div class="np-artist">${artistLink(t.album_artist || t.artist)}${t.album_artist && t.artist !== t.album_artist ? `<span class="muted small"> · ${esc(t.artist)}</span>` : ""}</div>
-      <div class="np-album"><a href="#/album/${encodeURIComponent(t.album_id)}">${esc(t.album)}</a>${album?.versions > 1 ? `<a href="#/work/${encodeURIComponent(album.work_id)}">${album.versions} versions</a>` : ""}</div>
-      ${album ? lineageHTML(album.curation.lineage) : ""}
-      ${errBox}
+      <div class="np-head"><div><h1 class="np-title">${esc(t.title)}</h1>
+        <div class="np-artist">${artistLink(t.album_artist || t.artist)}${t.album_artist && t.artist !== t.album_artist ? `, ${esc(t.artist)}` : ""}<br>${albumLink(t.album_id, album?.work_title || t.album)}</div></div>
+        ${many ? `<button class="np-ver" id="np-ver"><b>${esc(albumVer(album))}</b>Switch version</button>` : album ? `<span class="np-ver"><b>${esc(albumVer(album))}</b></span>` : ""}</div>
+      ${z.error ? `<p class="lk-err np-err">${esc(z.error)}</p>` : ""}
       <canvas class="big-wave" id="np-wave" aria-label="Seek" role="slider" tabindex="0"></canvas>
       <div class="np-times"><span id="np-pos"></span><span id="np-dur"></span></div>
       ${z.compare ? `<button class="btn" id="np-cmp" style="margin-top:10px">Comparing versions: open</button>` : ""}
@@ -1550,32 +1861,77 @@ async function renderNow() {
         <button id="np-next" aria-label="Next"><svg class="icon"><use href="#i-next"/></svg></button>
         <button id="np-repeat" class="np-rep" aria-label="Repeat the queue" aria-pressed="${!!z.repeat}" title="Repeat the queue"><svg class="icon"><use href="#i-repeat"/></svg></button>
       </div>
-      <div class="np-foot">
-        <button class="np-zone" id="np-zone"><svg class="icon"><use href="#${zoneIcon(z.kind)}"/></svg><span>${esc(z.name)}</span></button>
-        <div class="volbox" id="np-vol"></div>
-      </div>
+      <div class="np-foot"><button class="np-zone" data-zp-open aria-haspopup="dialog"></button><div class="volbox" id="np-vol"></div></div>
       <details class="drawer np-signal" ${store.get("np-signal", false) ? "open" : ""}>
-        <summary><span class="d-title quality" style="color:${qcol}"><span class="lamp ${esc(sp.quality)}"></span>${esc(pathLabel(sp) || "Signal path")}</span><span class="d-sum">${esc(sp.output || "")}</span></summary>
+        <summary><span class="quality ${qcls}"><span class="lamp ${esc(sp.quality)}"></span>${esc([pathLabel(sp) || "Signal path", t.format].filter(Boolean).join(", "))}</span></summary>
         <div class="signal" style="--quality:${qcol}">
           <div class="node"><span>${esc(sp.source || t.format)}<small>Source file</small></span></div>
           ${(sp.steps || []).map((s) => `<div class="node"><span>${esc(s)}</span></div>`).join("")}
           <div class="node"><span>${esc(sp.output || z.name)}<small>${esc(z.name)}</small></span></div>
         </div>
       </details>
+      <a class="np-next" href="#/queue" id="np-up" hidden></a>
     </div></div>`;
   bindScrub($("#np-wave"), () => zone()?.now_playing?.duration);
+  $("#np-close").onclick = closeNow;
   $("#np-play").onclick = () => control("toggle");
   $("#np-prev").onclick = () => control("previous");
   $("#np-next").onclick = () => control("next");
-  $("#np-zone").onclick = () => openZones();
+  view.querySelectorAll("[data-zp-open]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); openZonePanel(); });
   $("#np-repeat").onclick = () => control("repeat", !zone()?.repeat);
   $("#np-cmp") && ($("#np-cmp").onclick = openCompare);
-  bindSwipe(view.querySelector(".np-art"));
-  const sig = view.querySelector(".np-signal");
-  sig.addEventListener("toggle", () => store.set("np-signal", sig.open));
-  renderVolume($("#np-vol"), z);
+  $("#np-ver")?.id && many && ($("#np-ver").onclick = () => openSwitch(album, t));
+  bindSwipe(view.querySelector(".np-covers"));
+  const sig2 = view.querySelector(".np-signal");
+  sig2.addEventListener("toggle", () => store.set("np-signal", sig2.open));
+  npLive(z);
   await peaksFor(t.id);
   renderPosition();
+}
+function closeNow() { S.depth > 0 ? history.back() : (location.hash = "#/library"); }
+/* the parts of Now Playing that change without a new track */
+let upKey = "";
+async function npLive(z) {
+  view.querySelectorAll("[data-zp-open]").forEach((b) => b.textContent = zoneLine(z));
+  renderVolume($("#np-vol"), z);
+  const el = $("#np-up");
+  if (!el) return;
+  const key = `${z.id}|${z.index}|${(z.queue || []).slice(z.index).join()}|${z.repeat}`;
+  if (key !== upKey || !el.innerHTML) {
+    upKey = key;
+    const left = (z.queue || []).length - z.index - 1;
+    if (left < 1) { el.hidden = false; el.innerHTML = `<span><small>Up next</small><b>Nothing: this is the last track</b></span><svg class="icon"><use href="#i-down"/></svg>`; return; }
+    const q = await api(`/api/zones/${encodeURIComponent(z.id)}/queue`).catch(() => null);
+    if (!q || upKey !== key || !$("#np-up")) return;
+    const next = q.tracks.slice(q.index + 1), secs = next.reduce((n, t) => n + (t.duration || 0), 0);
+    $("#np-up").hidden = false;
+    $("#np-up").innerHTML = `<span><small>Up next${z.repeat ? ", going round" : `, ${pl(next.length, "track")}, ${longTime(secs)}`}</small><b>${esc(next[0]?.title || "")}</b></span><svg class="icon"><use href="#i-down"/></svg>`;
+  }
+}
+const zoneLine = (z) => !z ? "Choose a zone" : [z.name, z.vol ? (z.muted ? "muted" : volText(z.vol, z.vol.value).replace("-", "−")) : ""].filter(Boolean).join(", ");
+
+/* Carry on from the same moment in another version */
+async function openSwitch(album, t) {
+  const sheet = openSheet(`<h2 style="margin-top:0">Switch version</h2><p class="muted">${esc(t.title)} carries on from the same moment.</p><div id="sw" class="muted">Finding this song in the others…</div>`);
+  sheet.setAttribute("aria-label", "Switch version");
+  let w;
+  try { w = await api(`/api/versions/${encodeURIComponent(album.work_id)}`); } catch (e) { return void ($("#sw") && ($("#sw").textContent = e.message)); }
+  if (!$("#sw")) return;
+  const row = w.matrix.find((r) => Object.values(r.cells).some((c) => c.track_id === t.id));
+  const by = new Map(album.siblings.map((v) => [v.id, v]));
+  $("#sw").classList.remove("muted");
+  $("#sw").innerHTML = `<ul class="list">${w.versions.map((v) => {
+    const s = by.get(v.id) || v, c = row?.cells[v.id], cur = c?.track_id === t.id;
+    return `<li class="${cur ? "current" : ""}"><button class="lk-cand" ${c && !cur ? `data-to="${c.track_id}"` : "disabled"} style="${c ? "" : "opacity:.5"}">
+      ${s.has_art ? `<img class="thumb" src="${art(v.id, "s", s.art_v)}" alt="">` : `<span class="thumb"></span>`}
+      <span class="grow"><div><b>${esc(verName(s))}</b></div><div class="muted small">${esc([s.catalog, v.best_format, c?.dr != null ? `DR ${c.dr}` : ""].filter(Boolean).join(", "))}${c ? cur ? "" : c.cmp?.comparable && speedText(c.cmp, true) ? `, ${esc(speedText(c.cmp, true).toLowerCase())}` : "" : ", doesn't have this song"}</div></span>
+      <span class="small">${cur ? "Playing" : ""}</span></button></li>`;
+  }).join("")}</ul>${row && Object.keys(row.cells).length > 1 ? `<div class="actions"><button class="btn" id="sw-cmp">Compare by ear</button></div>` : ""}`;
+  sheet.querySelectorAll("[data-to]").forEach((b) => b.onclick = async () => {
+    closeZones();
+    try { await api(`/api/zones/${encodeURIComponent(S.zoneId)}/switch`, { method: "POST", body: { track_id: +b.dataset.to } }); } catch (e) { toast(e.message); }
+  });
+  $("#sw-cmp") && ($("#sw-cmp").onclick = () => startCompare(w, row, album.id));
 }
 
 /* Swipe the cover to skip, as on most phones' players */
@@ -1596,17 +1952,16 @@ function bindSwipe(el) {
 
 /* ---------------- settings ---------------- */
 const THEMES = [
-  { id: null, name: "System", note: "Follows your device", sw: ["#1c1713", "#e3e6ea", "#f0b54a"] },
-  { id: "dark", name: "Dark", note: "Warm tape oxide", sw: ["#1c1713", "#2a231d", "#ede4d6", "#f0b54a"] },
-  { id: "light", name: "Light", note: "Archive grey", sw: ["#e3e6ea", "#f2f3f5", "#231c16", "#a86a00"] },
-  { id: "vintage", name: "Vintage", note: "1970s keycaps", sw: ["#ddd3bf", "#77736b", "#d9541e", "#2f6f80"] },
+  { id: null, name: "System", note: "Follows your device", sw: ["#17191b", "#e6e8ea", "#f0b54a"] },
+  { id: "dark", name: "Dark", note: "Neutral, near black", sw: ["#17191b", "#2b2f32", "#eceae4", "#f0b54a"] },
+  { id: "light", name: "Light", note: "Archive grey", sw: ["#e6e8ea", "#f4f5f6", "#1b1e20", "#8a5600"] },
+  { id: "vintage", name: "Vintage", note: "1970s keycaps", sw: ["#ddd3bf", "#4a463f", "#a1370a", "#22596a"] },
   { id: "oled", name: "OLED Black", note: "True black", sw: ["#000000", "#161616", "#e9e6e1", "#f0b54a"] },
 ];
 function applyTheme(id) {
   if (id) document.documentElement.dataset.theme = id; else delete document.documentElement.dataset.theme;
   store.set("theme", id);
-  const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
-  document.querySelector('meta[name="theme-color"]').setAttribute("content", bg);
+  themeColour();
   renderPosition();
 }
 
@@ -1983,6 +2338,7 @@ async function renderStreamers(el, list) {
   el.querySelectorAll("[data-st-rm]").forEach((b) => b.onclick = async () => renderStreamers(el, await api(`/api/streamers/${encodeURIComponent(b.dataset.stRm)}`, { method: "DELETE" })));
 }
 
+const gb = (mb) => mb >= 1000 ? `${(mb / 1000).toFixed(mb >= 10000 ? 0 : 1)} GB` : `${Math.round(mb)} MB`;
 async function renderSettings() {
   setNav("settings");
   const cur = store.get("theme", null);
@@ -1990,7 +2346,7 @@ async function renderSettings() {
   const md = await api("/api/metadata/settings");
   const L = st.library, sc = st.scan, an = st.analysis;
   const mf = await api("/api/music-folders");
-  view.innerHTML = `<h1 style="margin:10px 0 18px">Settings</h1>
+  view.innerHTML = `<h1>Settings</h1>
     <div id="app-server" hidden></div>
     <h2 style="margin-top:0">Music folders</h2>
     <div id="mf-list">${foldersHTML(mf)}</div>
@@ -2027,6 +2383,7 @@ async function renderSettings() {
     <p class="muted">${sc.last && !sc.running ? `Last scanned ${new Date(sc.last * 1000).toLocaleString()}.` : ""}
       ${st.progress && !st.progress.analysis.to_go ? ` Waveforms and dynamic range measured for all ${L.tracks.toLocaleString()} tracks.` : ""}</p>
     <div id="lib-progress">${progressHTML(st.progress, { idle: true })}</div>
+    ${st.ram_cache?.limit_mb ? `<p class="muted">Music held ready in the server's memory: ${pl(st.ram_cache.files, "track")}, ${gb(st.ram_cache.mb)} of the ${gb(st.ram_cache.limit_mb * 1.048576)} set aside.</p>` : ""}
     ${sc.offline?.length ? `<p style="color:var(--rose)">Not found during the last scan, so their albums were kept: ${sc.offline.map(esc).join(", ")}. Check the drive or share is mounted.</p>` : ""}
     <div class="actions">
       <button class="btn" id="rescan">Scan for changes</button>
@@ -2092,10 +2449,21 @@ async function renderSettings() {
 let searchTimer;
 $("#q").addEventListener("input", (e) => {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => { location.hash = e.target.value.trim() ? `#/search/${encodeURIComponent(e.target.value.trim())}` : "#/"; }, 250);
+  searchTimer = setTimeout(() => { const q = e.target.value.trim(), on = location.hash.startsWith("#/search");
+    if (!q) { if (on) S.depth > 0 ? history.back() : (location.hash = "#/library"); return; }
+    const to = `#/search/${encodeURIComponent(q)}`;
+    on ? location.replace(to) : (location.hash = to);       // one step back leaves the search, however much was typed
+  }, 200);
 });
+$("#q-open").onclick = () => { document.body.classList.add("searching"); $("#q").focus(); };
+$("#q").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.target.value = ""; document.body.classList.remove("searching"); e.target.blur(); } });
+$("#q").addEventListener("blur", (e) => { if (!e.target.value) document.body.classList.remove("searching"); });
 
-async function route() {
+const shrug = (e) => {
+  if (e === GONE) return;
+  view.innerHTML = `<div class="empty"><h2>This page didn't load</h2><p>${esc(e.message)}</p><p>Check that Tonearm Core is running, then reload.</p></div>`;
+};
+async function draw() {
   const [, page, arg] = location.hash.replace(/^#\/?/, "#/").split("/");
   const a = arg ? decodeURIComponent(arg) : "";
   try {
@@ -2111,24 +2479,43 @@ async function route() {
     else if (page === "search") await renderSearch(a);
     else if (page === "settings") await renderSettings();
     else await renderHome();
-  } catch (e) {
-    view.innerHTML = `<div class="empty"><h2>This page didn't load</h2><p>${esc(e.message)}</p><p>Check that Tonearm Core is running, then reload.</p></div>`;
-  }
-  if (!page || !["now", "queue"].includes(page)) window.scrollTo(0, 0);
+  } catch (e) { shrug(e); }
 }
-window.addEventListener("hashchange", route);
+/* Going back to a page puts it back as you left it: same place, same versions fanned out. */
+history.scrollRestoration = "manual";
+const places = new Map();        // history entry -> { y, shown, fan }
+let place = null;
+addEventListener("scroll", () => { if (place && !S.leaving) Object.assign(place, { y: scrollY, shown: S.shown, fan: S.fan }); }, { passive: true });
+async function route() {
+  const key = history.state?.tk, back = key != null && places.has(key);
+  const id = key ?? `${Date.now()}-${Math.random()}`;
+  if (key == null) history.replaceState({ ...history.state, tk: id, depth: S.depth = place ? (S.depth || 0) + 1 : 0 }, "");
+  else S.depth = history.state.depth || 0;
+  if (place) Object.assign(place, { fan: S.fan });
+  const was = back ? places.get(key) : { y: 0 };
+  places.set(id, place = was);
+  S.nav++; S.leaving = true; S.editing = false;
+  S.shown = was.shown || 0; S.fan = was.fan || null;
+  if (!location.hash.startsWith("#/search")) document.body.classList.remove("searching");
+  updateBack(); closeZonePanel();
+  const seq = S.nav, y = was.y || 0;
+  await draw();
+  if (S.nav !== seq) return;
+  scrollTo(0, y);
+  S.leaving = false;
+}
+/* the same page again with whatever is new, without moving it */
+async function refresh() { if (!midEdit()) await draw(); }
+addEventListener("hashchange", route);
 
-/* Back: the desktop app has no browser toolbar, so pages deeper than the
-   main sections get a back button. */
-let navDepth = 0;
-window.addEventListener("hashchange", () => { navDepth++; updateBack(); });
+/* Back: the desktop app has no browser toolbar, so pages below the three
+   sections get a back button. */
 function updateBack() {
-  const deep = /^#\/(album|artist|work|search)\//.test(location.hash);
   const b = $("#back");
-  if (b) b.hidden = !deep;
+  if (b) b.hidden = !/^#\/(album|artist|artists|work|search|queue|zones|settings|now)\b/.test(location.hash);
 }
 document.addEventListener("click", (e) => {
-  if (e.target.closest("#back")) { navDepth > 0 && history.length > 1 ? history.back() : (location.hash = "#/"); }
+  if (e.target.closest("#back")) { S.depth > 0 ? history.back() : (location.hash = /^#\/(album|artists?)\b/.test(location.hash) ? "#/library" : "#/"); }
 });
 document.addEventListener("keydown", (e) => {
   if (e.altKey && e.key === "ArrowLeft") history.back();
@@ -2141,14 +2528,13 @@ document.addEventListener("keydown", (e) => {
     if (!(e.key === " " && e.target.closest("#sheet .cmp-v"))) return;
   }
   if (e.key === " ") { e.preventDefault(); if (!e.repeat) control("toggle"); }
-  if (e.key === "/") { e.preventDefault(); $("#q").focus(); }
+  if (e.key === "/") { e.preventDefault(); document.body.classList.add("searching"); $("#q").focus(); }
 });
 $("#t-q").addEventListener("click", (e) => { if (zone()?.compare) { e.stopPropagation(); openCompare(); } });
 
 (async function init() {
   applyTheme(store.get("theme", null));
   try { const s = await api("/api/stats"); S.stats = s.library; S.media = s.source_media; } catch {}
-  railStats();
   connect();
   route();
   updateBack();
